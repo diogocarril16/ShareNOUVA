@@ -2,7 +2,7 @@
 
 **Os teus ficheiros, a brilhar em rede.** Partilha de ficheiros bonita e segura para correres em casa ou na empresa: 2FA, gestão de utilizadores e permissões, links públicos, ZIPs sem limite e retomáveis. Um único container, sem dependências.
 
-**🌐 Apresentação e guia de instalação passo a passo: https://diogocarril16.github.io/sharenouva/**
+**🌐 Apresentação e guia de instalação passo a passo: https://diogocarril16.github.io/ShareNOUVA/**
 
 ![ShareNOUVA — vista de ficheiros](docs/img/files.jpg)
 
@@ -23,7 +23,7 @@ Abre `http://localhost:8080`. Ou num só comando:
 docker run -d --name sharenouva -p 8080:8080 -v sharenouva-data:/data -v sharenouva-files:/srv/files --restart unless-stopped ghcr.io/diogocarril16/sharenouva:latest
 ```
 
-Guias para Docker Desktop, Podman, NAS (Synology, UGREEN, QNAP, Unraid, Portainer), VM, Kubernetes e HTTPS na [página do projeto](https://diogocarril16.github.io/sharenouva/#instalar). A imagem `ghcr.io/diogocarril16/sharenouva` existe para amd64 e arm64.
+Guias para Docker Desktop, Podman, NAS (Synology, UGREEN, QNAP, Unraid, Portainer), VM, Kubernetes e HTTPS na [página do projeto](https://diogocarril16.github.io/ShareNOUVA/#instalar). A imagem `ghcr.io/diogocarril16/sharenouva` existe para amd64 e arm64.
 
 ## Sem Docker
 

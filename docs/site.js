@@ -8,7 +8,7 @@
   const RUN_FLAGS = `-p 8080:8080 -v sharenouva-data:/data -v sharenouva-files:/srv/files --read-only --tmpfs /tmp --security-opt no-new-privileges --cap-drop ALL`;
 
   // Igual ao docker-compose.yml do repositório (há um teste que o confirma).
-  const COMPOSE = `# ✦ ShareNOUVA — https://diogocarril16.github.io/sharenouva/
+  const COMPOSE = `# ✦ ShareNOUVA — https://diogocarril16.github.io/ShareNOUVA/
 # Arrancar:                          docker compose up -d
 # Palavra-passe inicial do admin:    docker compose logs sharenouva
 # Atualizar:                         docker compose pull && docker compose up -d
