@@ -5,6 +5,9 @@ node_modules
 .claude
 docs
 deploy
+dist
+tools
+tests
 *.md
 LICENSE
 Dockerfile

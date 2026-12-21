@@ -541,13 +541,13 @@ case "$SOURCE_MODE" in
   git)     git clone --depth 1 "$SOURCE_URL" "$TMP/src" ;;
   tarball) mkdir -p "$TMP/src" && curl -fsSL "$SOURCE_URL" | tar -xz -C "$TMP/src" --strip-components=1 ;;
   local)   SRC="\${1:-$(cd "$(dirname "$0")" && pwd)}"
-           [ -f "$SRC/server.js" ] || fail "Não encontrei server.js em $SRC. Põe este script na pasta do código ou indica-a como argumento."
-           mkdir -p "$TMP/src" && cp -a "$SRC/server.js" "$SRC/package.json" "$SRC/lib" "$SRC/public" "$TMP/src/" ;;
+           [ -f "$SRC/launcher.js" ] || fail "Não encontrei launcher.js em $SRC. Põe este script na pasta do código ou indica-a como argumento."
+           mkdir -p "$TMP/src" && cp -a "$SRC/launcher.js" "$SRC/cli.js" "$SRC/server.js" "$SRC/package.json" "$SRC/lib" "$SRC/public" "$TMP/src/" ;;
 esac
-[ -f "$TMP/src/server.js" ] && [ -d "$TMP/src/lib" ] || fail "O código obtido não parece ser o ShareNOUVA"
+[ -f "$TMP/src/launcher.js" ] && [ -d "$TMP/src/lib" ] || fail "O código obtido não parece ser o ShareNOUVA"
 mkdir -p "$INSTALL_DIR"
 rm -rf "$INSTALL_DIR/lib" "$INSTALL_DIR/public"
-cp -a "$TMP/src/server.js" "$TMP/src/package.json" "$TMP/src/lib" "$TMP/src/public" "$INSTALL_DIR/"
+cp -a "$TMP/src/launcher.js" "$TMP/src/cli.js" "$TMP/src/server.js" "$TMP/src/package.json" "$TMP/src/lib" "$TMP/src/public" "$INSTALL_DIR/"
 chown -R root:root "$INSTALL_DIR" && chmod -R u=rwX,go=rX "$INSTALL_DIR"
 
 say "A preparar pastas…"
@@ -578,7 +578,7 @@ User=$SVC_USER
 Group=$SVC_USER
 WorkingDirectory=$INSTALL_DIR
 EnvironmentFile=/etc/sharenouva/sharenouva.env
-ExecStart=$NODE_BIN --disable-warning=ExperimentalWarning $INSTALL_DIR/server.js
+ExecStart=$NODE_BIN $INSTALL_DIR/launcher.js
 Restart=on-failure
 RestartSec=3
 UMask=0027

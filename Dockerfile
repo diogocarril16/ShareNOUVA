@@ -13,7 +13,7 @@ ENV NODE_ENV=production \
     SN_ROOT=/srv/files
 
 WORKDIR /app
-COPY --chown=root:root package.json server.js ./
+COPY --chown=root:root package.json server.js launcher.js cli.js ./
 COPY --chown=root:root lib ./lib
 COPY --chown=root:root public ./public
 
@@ -28,4 +28,4 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD node -e "fetch('http://127.0.0.1:'+(process.env.SN_PORT||8080)+'/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 
 STOPSIGNAL SIGTERM
-CMD ["node", "--disable-warning=ExperimentalWarning", "server.js"]
+CMD ["node", "launcher.js"]

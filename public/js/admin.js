@@ -1,12 +1,14 @@
 import { h, clear, icon, api, toast, modal, confirmDialog, fmtSize, fmtDate, fmtRel, parseUA, avatar, copyText } from './core.js';
 import { sharesTable } from './app.js';
 import { qrSvg } from './qr.js';
+import { updatePanel } from './update.js';
+import { showRecoveryCodes } from './recovery.js';
 
 let ctx;
 const ACTIONS = {
   login: ['Entrou', 'b-ok', 'logout'], logout: ['Saiu', 'b-dim', 'logout'], login_fail: ['Login falhado', 'b-bad', 'alert'],
-  login_locked: ['Tentativa em conta trancada', 'b-bad', 'lock'], login_blocked: ['Tentativa em conta bloqueada', 'b-bad', 'ban'],
-  lockout: ['Conta trancada', 'b-bad', 'lock'], rate_limited: ['Limite de pedidos', 'b-warn', 'alert'],
+  login_locked: ['Tentativa enquanto trancado', 'b-bad', 'lock'], login_blocked: ['Tentativa em conta bloqueada', 'b-bad', 'ban'],
+  lockout: ['IP trancado nesta conta', 'b-bad', 'lock'], rate_limited: ['Limite de pedidos', 'b-warn', 'alert'],
   password_change: ['Mudou palavra-passe', 'b-info', 'key'], '2fa_enable': ['Ativou 2FA', 'b-ok', 'shieldCheck'],
   '2fa_disable': ['Desativou 2FA', 'b-warn', 'shield'], '2fa_reset': ['2FA reposta', 'b-warn', 'shield'],
   '2fa_admin_setup': ['2FA configurada pelo admin', 'b-ok', 'shieldCheck'],
@@ -18,6 +20,10 @@ const ACTIONS = {
   user_create: ['Criou utilizador', 'b-ok', 'userPlus'], user_update: ['Editou utilizador', 'b-info', 'user'], user_delete: ['Eliminou utilizador', 'b-bad', 'trash'],
   user_block: ['Bloqueou utilizador', 'b-bad', 'ban'], user_unblock: ['Desbloqueou', 'b-ok', 'unlock'], user_unlock: ['Destrancou', 'b-ok', 'unlock'],
   user_logout: ['Terminou sessões', 'b-warn', 'logout'], session_revoke: ['Revogou sessão', 'b-warn', 'monitor'],
+  trash_restore: ['Restaurou', 'b-ok', 'refresh'], trash_purge: ['Eliminou de vez', 'b-bad', 'trash'],
+  recovery_code_used: ['Usou código de recuperação', 'b-warn', 'key'], recovery_codes_new: ['Criou códigos de recuperação', 'b-info', 'key'],
+  password_reset_cli: ['Palavra-passe reposta na consola', 'b-warn', 'key'], backup: ['Fez cópia de segurança', 'b-ok', 'save'],
+  app_update: ['Instalou atualização', 'b-ok', 'refresh'],
   settings_update: ['Alterou definições', 'b-info', 'sliders'], ip_ban: ['Baniu IP', 'b-bad', 'ban'], ip_unban: ['Removeu ban', 'b-ok', 'unlock'],
 };
 const actInfo = (a) => ACTIONS[a] || [a, 'b-dim', 'activity'];
@@ -33,7 +39,7 @@ function loading() { content().append(h('div', { class: 'stats' }, Array.from({ 
 /* ============================================================== DASHBOARD */
 async function dash() {
   document.title = 'Painel · ShareNOUVA';
-  ctx.setTop(h('h1', null, 'Painel de comando'), h('div', { class: 'spacer' }), h('button', { class: 'btn', onclick: dash }, icon('refresh', 16), 'Atualizar'));
+  ctx.setTop(h('h1', null, 'Painel de comando'), h('div', { class: 'spacer' }), h('button', { class: 'btn', onclick: dash }, icon('refresh', 16), 'Recarregar'));
   loading();
   let s;
   try { s = await api('GET', '/api/admin/stats'); } catch (e) { return toast(e.message, 'error'); }
@@ -299,7 +305,7 @@ async function adminSetup2fa(u) {
       h('p', { class: 'muted-p', style: { marginTop: '12px' } }, 'Não guardes esta chave noutro lado: depois de ativada, não volta a ser mostrada.')),
     actions: [
       { label: 'Cancelar' },
-      { label: 'Ativar 2FA', kind: 'primary', onClick: async () => { await api('POST', `/api/admin/users/${u.id}/2fa/enable`, { code: code.value }); toast(`2FA ativada para ${u.username} ✦`, 'success'); users(); } },
+      { label: 'Ativar 2FA', kind: 'primary', onClick: async () => { const r = await api('POST', `/api/admin/users/${u.id}/2fa/enable`, { code: code.value }); toast(`2FA ativada para ${u.username} ✦`, 'success'); showRecoveryCodes(r.recoveryCodes, { who: u.username, onClose: users }); } },
     ],
   });
 }
@@ -535,19 +541,35 @@ function banDialog(ip, then) {
   });
 }
 
+function backupPanel(b) {
+  const box = h('div');
+  const draw = () => clear(box).append(
+    b.error ? h('div', { class: 'note warn' }, icon('alert', 18), h('span', null, `A última cópia falhou: ${b.error}`)) : '',
+    h('p', { class: 'upd-line' }, h('b', null, b.last ? `Última cópia: ${fmtRel(b.last)}` : 'Ainda não há cópias'), h('br'), `${b.count} guardadas em ${b.dir}`),
+    b.external ? '' : h('p', { class: 'desc' }, 'Estão no mesmo disco dos dados. Para as pôr noutro, define SN_BACKUP_DIR.'),
+    h('button', { class: 'btn', type: 'button', onclick: async (e) => {
+      e.currentTarget.disabled = true;
+      try { b = await api('POST', '/api/admin/backup', {}); toast('Cópia guardada ✦', 'success'); } catch (ex) { toast(ex.message, 'error'); }
+      draw();
+    } }, icon('save', 16), 'Copiar agora'));
+  draw();
+  return h('div', { class: 'panel panel-pad' }, h('h3', null, icon('archive'), 'Cópias de segurança'),
+    h('p', { class: 'desc' }, 'Contas, permissões e definições, uma vez por dia (guarda as últimas 14). Não inclui os teus ficheiros.'), box);
+}
+
 async function settings() {
   document.title = 'Definições · ShareNOUVA';
   ctx.setTop(h('h1', null, 'Definições'));
   loading();
-  let s, bans;
-  try { [s, bans] = await Promise.all([api('GET', '/api/admin/settings'), api('GET', '/api/admin/bans')]); } catch (e) { return toast(e.message, 'error'); }
+  let s, bans, bk;
+  try { [s, bans, bk] = await Promise.all([api('GET', '/api/admin/settings'), api('GET', '/api/admin/bans'), api('GET', '/api/admin/backup')]); } catch (e) { return toast(e.message, 'error'); }
   const v = s.settings;
   const f = {};
   const num = (k, label, hint, min, max) => { f[k] = h('input', { class: 'input', type: 'number', min, max, value: v[k] }); return h('label', { class: 'field' }, h('span', null, label), f[k], hint ? h('small', null, hint) : null); };
   const sw = (k, label, hint) => { const x = switchEl(label, hint, v[k]); f[k] = x.input; return x.el; };
   f.instanceName = h('input', { class: 'input', value: v.instanceName, maxlength: '40' });
   const grid = h('div', { class: 'settings-grid' },
-    h('div', { class: 'panel panel-pad' }, h('h3', null, icon('lock'), 'Proteção de login'), h('p', { class: 'desc' }, 'Contra ataques de força bruta.'),
+    h('div', { class: 'panel panel-pad' }, h('h3', null, icon('lock'), 'Proteção de login'), h('p', { class: 'desc' }, 'Tranca só o IP que falha: ninguém consegue trancar a conta de outra pessoa.'),
       h('div', { class: 'grid2' }, num('lockoutThreshold', 'Falhas até trancar', null, 2, 50), num('lockoutMinutes', 'Minutos trancada', null, 1, 1440)),
       num('ipRateLimitPerMin', 'Tentativas de login por IP / minuto', 'Acima disto o IP recebe “aguarda um minuto”', 3, 1000)),
     h('div', { class: 'panel panel-pad' }, h('h3', null, icon('key'), 'Palavras-passe & 2FA'), h('p', { class: 'desc' }, 'Políticas aplicadas a todas as contas.'),
@@ -558,13 +580,16 @@ async function settings() {
     h('div', { class: 'panel panel-pad' }, h('h3', null, icon('sparkle'), 'Geral'), h('p', { class: 'desc' }, 'Partilhas, limites e retenção.'),
       h('label', { class: 'field' }, h('span', null, 'Nome da instância'), f.instanceName),
       h('div', { class: 'grid2' }, num('maxUploadMB', 'Upload máx. (MB)', null, 1, 1048576), num('auditRetentionDays', 'Guardar auditoria (dias)', null, 1, 3650)),
-      sw('allowPublicShares', 'Permitir links públicos', 'Desligar suspende todos os links existentes')));
+      num('trashDays', 'Guardar na reciclagem (dias)', 'Com 0 fica desligada: elimina logo e esvazia o que lá estiver', 0, 365),
+      sw('allowPublicShares', 'Permitir links públicos', 'Desligar suspende todos os links existentes')),
+    updatePanel(sw('checkUpdates', 'Procurar versões novas', 'Pergunta ao GitHub de 6 em 6 horas. Mais nada sai do servidor.')),
+    backupPanel(bk));
   const save = h('button', { class: 'btn btn-primary' }, icon('save', 16), 'Guardar definições');
   save.addEventListener('click', async () => {
     const payload = {};
     for (const [k, el] of Object.entries(f)) payload[k] = el.type === 'checkbox' ? el.checked : el.type === 'number' ? parseInt(el.value, 10) : el.value;
     save.disabled = true;
-    try { await api('PUT', '/api/admin/settings', payload); toast('Definições guardadas ✦', 'success'); ctx.state.instance.name = payload.instanceName; }
+    try { await api('PUT', '/api/admin/settings', payload); toast('Definições guardadas ✦', 'success'); ctx.state.instance.name = payload.instanceName; ctx.state.instance.trashDays = payload.trashDays; }
     catch (e) { toast(e.message, 'error'); } finally { save.disabled = false; }
   });
 

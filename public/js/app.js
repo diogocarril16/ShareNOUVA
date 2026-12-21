@@ -1,3 +1,6 @@
+import { updateBadge, initUpdate } from './update.js';
+import { viewTrash } from './trash.js';
+import { showRecoveryCodes } from './recovery.js';
 import { qrSvg } from './qr.js';
 import {
   h, clear, icon, TYPE_ICON, logo, api, session, toast, modal, confirmDialog, promptDialog,
@@ -60,9 +63,17 @@ function renderLogin(message) {
   const creds = h('div', null,
     h('label', { class: 'field' }, h('span', null, 'Utilizador'), h('div', { class: 'input-icon' }, icon('user', 17), user)),
     h('label', { class: 'field' }, h('span', null, 'Palavra-passe'), h('div', { class: 'input-icon' }, icon('lock', 17), pass)));
+  let recovery = false;
   const otpStep = h('div', { class: 'hidden' },
     h('div', { class: 'note' }, icon('shieldCheck', 18), h('span', null, 'Verificação em dois passos. Abre a tua app autenticadora e escreve o código de 6 dígitos.')),
-    h('label', { class: 'field' }, otp));
+    h('label', { class: 'field' }, otp),
+    h('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: (e) => {
+      recovery = !recovery;
+      otp.value = ''; otp.maxLength = recovery ? 11 : 6; otp.placeholder = recovery ? 'XXXXX-XXXXX' : '······';
+      otp.inputMode = recovery ? 'text' : 'numeric'; otp.classList.toggle('is-recovery', recovery);
+      e.currentTarget.textContent = recovery ? 'Usar a app autenticadora' : 'Não tens o telemóvel? Usa um código de recuperação';
+      otp.focus();
+    } }, 'Não tens o telemóvel? Usa um código de recuperação'));
   const btn = h('button', { class: 'btn btn-primary btn-block', type: 'submit' }, 'Entrar na órbita');
   let needOtp = false;
   const form = h('form', { class: 'login-card', autocomplete: 'on' },
@@ -93,7 +104,7 @@ function renderLogin(message) {
       btn.textContent = needOtp ? 'Verificar' : label;
     } finally { btn.disabled = false; if (btn.textContent === 'A verificar…') btn.textContent = label; }
   });
-  otp.addEventListener('input', () => { otp.value = otp.value.replace(/\D/g, ''); if (otp.value.length === 6) form.requestSubmit(); });
+  otp.addEventListener('input', () => { if (recovery) { otp.value = otp.value.toUpperCase(); return; } otp.value = otp.value.replace(/\D/g, ''); if (otp.value.length === 6) form.requestSubmit(); });
   app.append(cosmicStage(form));
 }
 
@@ -171,6 +182,7 @@ async function logout() {
 const NAV = [
   { id: 'files', label: 'Ficheiros', icon: 'folder', href: '#/files/' },
   { id: 'shares', label: 'Os meus links', icon: 'link', href: '#/shares' },
+  { id: 'trash', label: 'Reciclagem', icon: 'trash', href: '#/trash', perm: 'delete' },
   { id: 'account', label: 'Conta & segurança', icon: 'shieldCheck', href: '#/account' },
 ];
 const ADMIN_NAV = [
@@ -186,12 +198,13 @@ function renderShell() {
   clear(app);
   const nav = h('nav', { class: 'nav' });
   const mk = (n) => h('a', { href: n.href || `#/${n.id}`, 'data-id': n.id, onclick: () => shell.classList.remove('menu-open') }, icon(n.icon, 19), n.label);
-  nav.append(h('div', { class: 'nav-label' }, 'Espaço'), ...NAV.map(mk));
+  nav.append(h('div', { class: 'nav-label' }, 'Espaço'), ...NAV.filter((n) => !n.perm || can(n.perm)).map(mk));
   if (state.me.role === 'admin') nav.append(h('div', { class: 'nav-label' }, 'Comando'), ...ADMIN_NAV.map(mk));
   const u = state.me;
   const sidebar = h('aside', { class: 'sidebar' },
     logo({ size: 34 }), nav,
     h('div', { class: 'side-foot' },
+      u.role === 'admin' ? updateBadge() : null,
       h('div', { class: 'me-card' },
         avatar(u.displayName || u.username, 36),
         h('div', { class: 'who' }, h('b', null, u.displayName), h('small', null, u.role === 'admin' ? 'Administrador' : `@${u.username}`)),
@@ -203,6 +216,7 @@ function renderShell() {
   shell.addEventListener('click', (e) => { if (shell.classList.contains('menu-open') && !sidebar.contains(e.target) && !e.target.closest('.mobile-menu')) shell.classList.remove('menu-open'); });
   els.shell = shell; els.nav = nav;
   app.append(shell);
+  if (u.role === 'admin') initUpdate();
   setupDropzone();
 }
 
@@ -225,6 +239,7 @@ function router() {
     return viewFiles(p);
   }
   if (section === 'shares') return viewShares();
+  if (section === 'trash') { setNav('trash'); return viewTrash({ els, setTop, state, emptyState }); }
   if (section === 'account') return viewAccount();
   if (section === 'admin' && state.me.role === 'admin') {
     const id = 'admin/' + (rest[0] || 'dash');
@@ -552,13 +567,14 @@ async function rename(it) {
 }
 
 async function remove(items) {
+  const days = state.instance.trashDays;
   const ok = await confirmDialog({
     title: items.length === 1 ? `Eliminar “${items[0].name}”?` : `Eliminar ${items.length} itens?`,
-    message: items.some((i) => i.isDir) ? 'As pastas serão eliminadas com todo o conteúdo. Esta ação não pode ser desfeita.' : 'Esta ação não pode ser desfeita.',
+    message: !days ? 'A reciclagem está desligada: não dá para recuperar.' : `Vai para a reciclagem e podes restaurar durante ${days} dias.`,
     confirmLabel: 'Eliminar', danger: true, icon: 'trash',
   });
   if (!ok) return;
-  try { await api('POST', '/api/delete', { paths: items.map((i) => i.path) }); toast('Eliminado — perdido no vazio ✦', 'success'); state.sel.clear(); refresh(); }
+  try { await api('POST', '/api/delete', { paths: items.map((i) => i.path) }); toast(days ? 'Foi para a reciclagem' : 'Eliminado — perdido no vazio ✦', 'success'); state.sel.clear(); refresh(); }
   catch (e) { toast(e.message, 'error'); }
 }
 
@@ -932,7 +948,8 @@ async function viewAccount() {
     me.totpManaged
       ? h('div', { class: 'note' }, icon(me.totpEnabled ? 'check' : 'shield', 18), h('span', null, me.totpEnabled ? 'A 2FA está ativa e é gerida pelo administrador.' : 'A 2FA desta conta é gerida pelo administrador.'))
       : me.totpEnabled
-      ? h('div', null, h('div', { class: 'note' }, icon('check', 18), h('span', null, 'A 2FA está ativa. A tua conta tem escudos de plasma.')),
+      ? h('div', null, h('div', { class: 'note' }, icon('check', 18), h('span', null, `A 2FA está ativa. ${me.recoveryLeft ? `Tens ${me.recoveryLeft} códigos de recuperação por usar.` : 'Não tens códigos de recuperação: cria-os já.'}`)),
+        h('button', { class: 'btn', style: { marginRight: '8px' }, onclick: renewRecovery }, icon('key', 16), 'Novos códigos de recuperação'),
         me.needs2fa ? h('p', { class: 'desc' }, 'A 2FA é obrigatória para esta conta.') : h('button', { class: 'btn btn-danger', onclick: disable2fa }, icon('unlock', 16), 'Desativar 2FA'))
       : h('div', null, h('div', { class: 'note warn' }, icon('alert', 18), h('span', null, 'A 2FA está desligada. Recomendamos muito ativá-la.')),
         h('button', { class: 'btn btn-primary', onclick: () => setup2fa(viewAccount) }, icon('shieldCheck', 16), 'Ativar 2FA')));
@@ -968,8 +985,19 @@ async function setup2fa(after) {
       code),
     actions: [
       { label: 'Cancelar' },
-      { label: 'Ativar', kind: 'primary', onClick: async () => { await api('POST', '/api/me/2fa/enable', { code: code.value }); toast('2FA ativada — escudos no máximo ✦', 'success'); after?.(); } },
+      { label: 'Ativar', kind: 'primary', onClick: async () => { const r = await api('POST', '/api/me/2fa/enable', { code: code.value }); toast('2FA ativada — escudos no máximo ✦', 'success'); showRecoveryCodes(r.recoveryCodes, { onClose: after }); } },
     ],
+  });
+}
+
+function renewRecovery() {
+  const pw = h('input', { class: 'input', type: 'password', autocomplete: 'current-password' });
+  let codes = null;
+  modal({
+    title: 'Novos códigos de recuperação', icon: 'key',
+    body: h('div', null, h('p', { class: 'muted-p' }, 'Os códigos antigos deixam de funcionar. Confirma com a tua palavra-passe.'), h('label', { class: 'field' }, h('span', null, 'Palavra-passe'), pw)),
+    actions: [{ label: 'Cancelar' }, { label: 'Criar códigos', kind: 'primary', onClick: async () => { codes = (await api('POST', '/api/me/2fa/recovery', { password: pw.value })).recoveryCodes; } }],
+    onClose: () => { if (codes) showRecoveryCodes(codes, { onClose: viewAccount }); },
   });
 }
 

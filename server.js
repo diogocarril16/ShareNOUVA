@@ -15,6 +15,9 @@ const { Transform } = require('node:stream');
 const { open, DEFAULT_SETTINGS } = require('./lib/db');
 const sec = require('./lib/security');
 const F = require('./lib/files');
+const { createUpdater } = require('./lib/updater');
+const { createTrash } = require('./lib/trash');
+const { createBackup } = require('./lib/backup');
 const { HttpError, json, readJson, parseCookies, sha256, safeEqual, RateLimiter } = require('./lib/util');
 
 /* ------------------------------------------------------------------ config */
@@ -34,8 +37,11 @@ const INITIAL_PW_FILE = path.join(DATA, 'initial-admin-password.txt');
 fs.mkdirSync(ROOT, { recursive: true });
 const db = open(DATA);
 sec.init(DATA);
+const trash = createTrash({ db, root: ROOT });
+const backup = createBackup({ db, dataDir: DATA });
 
 const PERMS = ['download', 'upload', 'create', 'rename', 'delete', 'share', 'edit'];
+const KEEPALIVE_MS = 30_000;
 const USERNAME_RE = /^[a-zA-Z0-9._-]{2,32}$/;
 
 /* ---------------------------------------------------------------- settings */
@@ -133,7 +139,7 @@ function pubUser(u) {
     perms: userPerms(u), blocked, blockedReason: blocked ? u.blocked_reason : null, blockedUntil: blocked ? u.blocked_until : null,
     locked: !!(u.locked_until && u.locked_until > now), lockedUntil: u.locked_until && u.locked_until > now ? u.locked_until : null,
     failedAttempts: u.failed_attempts, mustChangePassword: !!u.must_change_pw && !u.lock_pw, passwordManaged: !!u.lock_pw, totpEnabled: !!u.totp_enabled,
-    require2fa: !!u.require_2fa, needs2fa: needs2fa(u), totpManaged: !!u.lock_2fa,
+    require2fa: !!u.require_2fa, needs2fa: needs2fa(u), totpManaged: !!u.lock_2fa, recoveryLeft: u.totp_enabled ? recoveryLeft(u.id) : 0,
     createdAt: u.created_at, lastLogin: u.last_login, lastIp: u.last_ip,
   };
 }
@@ -182,6 +188,19 @@ function loadSession(ctx) {
   ctx.user = u;
 }
 
+/** Uma transferência em curso conta como atividade: a sessão não expira enquanto houver bytes a passar. */
+function keepSessionAlive(ctx) {
+  const id = ctx.session.id, s = ctx.req.socket;
+  let bytes = s.bytesWritten + s.bytesRead;
+  const t = setInterval(() => {
+    const now = s.bytesWritten + s.bytesRead;
+    if (now !== bytes) db.prepare('UPDATE sessions SET last_seen = ? WHERE id = ?').run(Date.now(), id);
+    bytes = now;
+  }, KEEPALIVE_MS);
+  t.unref();
+  ctx.res.once('close', () => clearInterval(t));
+}
+
 /** Ensure the request is authenticated (and CSRF-safe for writes). */
 function auth(ctx, { allowPending = false, admin = false } = {}) {
   if (!ctx.user) throw new HttpError(401, 'Sessão terminada. Entra novamente.', 'AUTH');
@@ -207,16 +226,46 @@ function route(method, pattern, handler) {
 }
 
 /* =================================================================== AUTH */
+/** IPv6: conta a rede /64 inteira, senão bastava mudar de endereço para continuar a tentar. */
+function ipKey(ip) {
+  if (!ip || !ip.includes(':')) return ip || '?';
+  const [a, b = ''] = ip.split('%')[0].split('::');
+  const left = a.split(':').filter(Boolean), right = b.split(':').filter(Boolean);
+  const all = ip.includes('::') ? [...left, ...Array(Math.max(0, 8 - left.length - right.length)).fill('0'), ...right] : left;
+  return all.slice(0, 4).map((x) => x.replace(/^0+(?=.)/, '').toLowerCase()).join(':') + '::/64';
+}
+function clearFailures(userId) {
+  db.prepare('DELETE FROM login_fails WHERE user_id = ?').run(userId);
+  db.prepare('UPDATE users SET failed_attempts = 0, locked_until = NULL WHERE id = ?').run(userId);
+}
+/**
+ * Tranca só o IP que falha, para ninguém conseguir trancar a conta de outra pessoa.
+ * Contra ataques de muitos IPs ao mesmo tempo, os que nunca entraram nesta conta ficam à espera.
+ */
+function lockedUntil(ctx, u) {
+  const st = S(), now = Date.now(), ip = ipKey(ctx.ip);
+  const row = db.prepare('SELECT locked_until FROM login_fails WHERE user_id = ? AND ip = ?').get(u.id, ip);
+  if (row?.locked_until > now) return row.locked_until;
+  const windowMs = st.lockoutMinutes * 60_000;
+  const total = db.prepare('SELECT COALESCE(SUM(n), 0) AS n FROM login_fails WHERE user_id = ? AND ts > ?').get(u.id, now - windowMs).n;
+  if (total < st.lockoutThreshold * 5) return null;
+  const known = db.prepare("SELECT DISTINCT ip FROM audit WHERE action = 'login' AND user_id = ?").all(u.id).some((r) => ipKey(r.ip) === ip);
+  return known ? null : now + windowMs;
+}
 function registerFailure(ctx, u, why) {
-  const st = S();
-  const n = u.failed_attempts + 1;
-  if (n >= st.lockoutThreshold) {
-    db.prepare('UPDATE users SET failed_attempts = 0, locked_until = ? WHERE id = ?').run(Date.now() + st.lockoutMinutes * 60_000, u.id);
-    audit({ ...ctx, user: u }, 'lockout', u.username, `${n} tentativas falhadas — trancada ${st.lockoutMinutes} min`);
-  } else {
-    db.prepare('UPDATE users SET failed_attempts = ? WHERE id = ?').run(n, u.id);
-  }
+  const st = S(), now = Date.now(), ip = ipKey(ctx.ip);
+  // As falhas antigas deixam de contar ao fim de um dia; depois de cumprir o bloqueio, recomeça do zero.
+  db.prepare(`INSERT INTO login_fails (user_id, ip, n, ts) VALUES (?, ?, 1, ?) ON CONFLICT(user_id, ip) DO UPDATE SET
+    n = CASE WHEN ts < ? OR locked_until IS NOT NULL THEN 1 ELSE n + 1 END, locked_until = NULL, ts = excluded.ts`).run(u.id, ip, now, now - 86400_000);
+  const { n } = db.prepare('SELECT n FROM login_fails WHERE user_id = ? AND ip = ?').get(u.id, ip);
+  db.prepare('UPDATE users SET failed_attempts = failed_attempts + 1 WHERE id = ?').run(u.id);
   audit({ ...ctx, user: u }, 'login_fail', u.username, why);
+  if (n >= st.lockoutThreshold) {
+    const until = now + st.lockoutMinutes * 60_000;
+    db.prepare('UPDATE login_fails SET locked_until = ? WHERE user_id = ? AND ip = ?').run(until, u.id, ip);
+    db.prepare('UPDATE users SET locked_until = ? WHERE id = ?').run(until, u.id);   // só para mostrar no painel
+    audit({ ...ctx, user: u }, 'lockout', u.username, `${n} tentativas falhadas — ${ctx.ip} trancado ${st.lockoutMinutes} min`);
+  }
 }
 
 route('POST', '/api/auth/login', async (ctx) => {
@@ -236,9 +285,10 @@ route('POST', '/api/auth/login', async (ctx) => {
     throw new HttpError(401, 'Credenciais inválidas');
   }
   const now = Date.now();
-  if (u.locked_until && u.locked_until > now) {
+  const locked = lockedUntil(ctx, u);
+  if (locked) {
     audit({ ...ctx, user: u }, 'login_locked', u.username);
-    throw new HttpError(423, `Conta temporariamente trancada por excesso de tentativas. Tenta de novo em ${Math.ceil((u.locked_until - now) / 60000)} min.`, 'LOCKED');
+    throw new HttpError(423, `Demasiadas tentativas falhadas a partir daqui. Tenta de novo em ${Math.ceil((locked - now) / 60000)} min.`, 'LOCKED');
   }
   if (!(await sec.verifyPassword(password, u.password_hash))) {
     registerFailure(ctx, u, 'palavra-passe errada');
@@ -251,12 +301,14 @@ route('POST', '/api/auth/login', async (ctx) => {
   if (u.totp_enabled) {
     if (!body.totp) return json(ctx.res, 200, { totpRequired: true });
     const step = sec.verifyTotp(sec.decrypt(u.totp_secret), body.totp, u.totp_last_step);
-    if (step == null) {
+    if (step != null) db.prepare('UPDATE users SET totp_last_step = ? WHERE id = ?').run(step, u.id);
+    else if (useRecoveryCode(u, body.totp)) audit({ ...ctx, user: u }, 'recovery_code_used', u.username, `restam ${recoveryLeft(u.id)}`);
+    else {
       registerFailure(ctx, u, 'código 2FA errado');
       throw new HttpError(401, 'Código de verificação inválido', 'TOTP');
     }
-    db.prepare('UPDATE users SET totp_last_step = ? WHERE id = ?').run(step, u.id);
   }
+  db.prepare('DELETE FROM login_fails WHERE user_id = ? AND ip = ?').run(u.id, ipKey(ctx.ip));
   db.prepare('UPDATE users SET failed_attempts = 0, locked_until = NULL, last_login = ?, last_ip = ? WHERE id = ?').run(now, ctx.ip, u.id);
   createSession(ctx, u);
   audit({ ...ctx, user: u }, 'login', u.username);
@@ -282,7 +334,7 @@ route('GET', '/api/me', async (ctx) => {
       passwordChange: !!u.must_change_pw && !u.lock_pw,
       totpSetup: needs2fa(u) && !u.totp_enabled,
     },
-    instance: { name: st.instanceName, minPasswordLength: st.minPasswordLength, allowPublicShares: st.allowPublicShares, maxUploadMB: st.maxUploadMB },
+    instance: { name: st.instanceName, minPasswordLength: st.minPasswordLength, allowPublicShares: st.allowPublicShares, maxUploadMB: st.maxUploadMB, trashDays: st.trashDays },
   });
 });
 
@@ -308,11 +360,8 @@ route('POST', '/api/me/2fa/setup', async (ctx) => {
   const u = auth(ctx, { allowPending: true });
   if (u.lock_2fa) throw new HttpError(403, 'A 2FA desta conta é gerida pelo administrador');
   if (u.totp_enabled) throw new HttpError(400, 'A 2FA já está ativa');
-  const secret = sec.newTotpSecret();
-  db.prepare('UPDATE users SET totp_secret = ?, totp_last_step = NULL WHERE id = ?').run(sec.encrypt(secret), u.id);
-  const label = encodeURIComponent(`${S().instanceName}:${u.username}`);
-  const issuer = encodeURIComponent(S().instanceName);
-  json(ctx.res, 200, { secret, uri: `otpauth://totp/${label}?secret=${secret}&issuer=${issuer}&algorithm=SHA1&digits=6&period=30` });
+  const secret = pendingTotpSecret(u);
+  json(ctx.res, 200, { secret, uri: totpUri(u.username, secret) });
 });
 
 route('POST', '/api/me/2fa/enable', async (ctx) => {
@@ -322,10 +371,23 @@ route('POST', '/api/me/2fa/enable', async (ctx) => {
   if (u.totp_enabled) throw new HttpError(400, 'A 2FA já está ativa');
   if (!u.totp_secret) throw new HttpError(400, 'Inicia a configuração primeiro');
   const step = sec.verifyTotp(sec.decrypt(u.totp_secret), code, null);
-  if (step == null) throw new HttpError(400, 'Código inválido. Confirma a hora do telemóvel e tenta outra vez.');
+  if (step == null) throw totpSetupError(u, code);
   db.prepare('UPDATE users SET totp_enabled = 1, totp_last_step = ? WHERE id = ?').run(step, u.id);
   audit(ctx, '2fa_enable', u.username);
-  json(ctx.res, 200, { ok: true });
+  json(ctx.res, 200, { ok: true, recoveryCodes: newRecoveryCodes(u.id) });
+});
+
+route('POST', '/api/me/2fa/recovery', async (ctx) => {
+  const u = auth(ctx);
+  if (u.lock_2fa) throw new HttpError(403, 'A 2FA desta conta é gerida pelo administrador');
+  if (!u.totp_enabled) throw new HttpError(400, 'Ativa primeiro a 2FA');
+  const { password } = await readJson(ctx.req);
+  if (!(await sec.verifyPassword(str(password, 256), u.password_hash))) {
+    registerFailure(ctx, u, 'palavra-passe errada (códigos de recuperação)');
+    throw new HttpError(400, 'Palavra-passe errada');
+  }
+  audit(ctx, 'recovery_codes_new', u.username);
+  json(ctx.res, 200, { recoveryCodes: newRecoveryCodes(u.id) });
 });
 
 route('POST', '/api/me/2fa/disable', async (ctx) => {
@@ -334,7 +396,7 @@ route('POST', '/api/me/2fa/disable', async (ctx) => {
   if (u.lock_2fa) throw new HttpError(403, 'A 2FA desta conta é gerida pelo administrador');
   if (needs2fa(u)) throw new HttpError(400, 'A 2FA é obrigatória para a tua conta');
   if (!(await sec.verifyPassword(str(password, 256), u.password_hash))) throw new HttpError(400, 'Palavra-passe errada');
-  db.prepare('UPDATE users SET totp_enabled = 0, totp_secret = NULL, totp_last_step = NULL WHERE id = ?').run(u.id);
+  clear2fa(u.id);
   audit(ctx, '2fa_disable', u.username);
   json(ctx.res, 200, { ok: true });
 });
@@ -460,6 +522,7 @@ route('PUT', '/api/upload', async (ctx) => {
       },
     }), fs.createWriteStream(tmp, { flags: 'wx', highWaterMark: F.IO_CHUNK }));
     if (len >= 0 && bytes !== len) throw new HttpError(400, 'Envio incompleto');
+    if (existing && S().trashDays > 0) await trash.put(target.full, u);   // a versão substituída fica na reciclagem
     await fsp.rename(tmp, target.full);
   } catch (e) {
     await fsp.rm(tmp, { force: true }).catch(() => {});
@@ -539,10 +602,56 @@ route('POST', '/api/delete', async (ctx) => {
   for (const p of paths) {
     const r = await F.resolveIn(root, p);
     if (r.rel === '/') throw new HttpError(400, 'Não podes eliminar a raiz');
-    await fsp.rm(r.full, { recursive: true, force: true });
-    audit(ctx, 'delete', r.rel);
+    if (S().trashDays > 0) await trash.put(r.full, u);
+    else await fsp.rm(r.full, { recursive: true, force: true });
+    audit(ctx, 'delete', r.rel, S().trashDays > 0 ? 'para a reciclagem' : '');
   }
   json(ctx.res, 200, { ok: true });
+});
+
+/* ------------------------------------------------------------ reciclagem */
+/** Cada pessoa vê o que ela eliminou dentro da sua pasta; os administradores veem tudo. */
+function trashRows(u) {
+  const rows = db.prepare('SELECT * FROM trash ORDER BY deleted_at DESC, id DESC').all();
+  if (u.role === 'admin') return rows;
+  const root = userRoot(u);
+  return rows.filter((r) => r.user_id === u.id && F.within(root, path.resolve(ROOT, '.' + r.path)));
+}
+async function trashSelection(ctx, u) {
+  need(u, 'delete');
+  const { ids, all } = await readJson(ctx.req);
+  const rows = trashRows(u);
+  if (all === true) return rows;
+  if (!Array.isArray(ids) || !ids.length || ids.length > 1000) throw new HttpError(400, 'Seleção inválida');
+  const picked = rows.filter((r) => ids.includes(r.id));
+  if (!picked.length) throw new HttpError(404, 'Este item já não está na reciclagem');
+  return picked;
+}
+const trashLabel = (u, r) => u.role === 'admin' ? r.path : '/' + path.relative(userRoot(u), path.resolve(ROOT, '.' + r.path)).split(path.sep).join('/');
+
+route('GET', '/api/trash', async (ctx) => {
+  const u = auth(ctx);
+  need(u, 'delete');
+  const days = S().trashDays;
+  json(ctx.res, 200, { days, items: trashRows(u).map((r) => {
+    const label = trashLabel(u, r);
+    return { id: r.id, name: path.posix.basename(r.path), path: label, isDir: !!r.is_dir, size: r.size, by: r.username, deletedAt: r.deleted_at, expiresAt: r.deleted_at + days * 86400_000 };
+  }) });
+});
+
+route('POST', '/api/trash/restore', async (ctx) => {
+  const u = auth(ctx);
+  const rows = await trashSelection(ctx, u);
+  const base = u.role === 'admin' ? ROOT : userRoot(u);
+  for (const r of rows) audit(ctx, 'trash_restore', await trash.restore(r, base));
+  json(ctx.res, 200, { ok: true, count: rows.length });
+});
+
+route('POST', '/api/trash/purge', async (ctx) => {
+  const u = auth(ctx);
+  const rows = await trashSelection(ctx, u);
+  for (const r of rows) { await trash.purge(r); audit(ctx, 'trash_purge', r.path); }
+  json(ctx.res, 200, { ok: true, count: rows.length });
 });
 
 route('GET', '/api/search', async (ctx) => {
@@ -845,7 +954,8 @@ route('PATCH', '/api/admin/users/:id', async (ctx) => {
     let pw = str(b.password, 256);
     if (!pw) pw = generated = sec.randomPassword(14);
     else { const err = sec.checkPasswordPolicy(pw, t.username, S().minPasswordLength); if (err) throw new HttpError(400, err); }
-    db.prepare('UPDATE users SET password_hash = ?, must_change_pw = 1, failed_attempts = 0, locked_until = NULL WHERE id = ?').run(await sec.hashPassword(pw), t.id);
+    db.prepare('UPDATE users SET password_hash = ?, must_change_pw = 1 WHERE id = ?').run(await sec.hashPassword(pw), t.id);
+    clearFailures(t.id);
     if (t.id !== me.id) db.prepare('DELETE FROM sessions WHERE user_id = ?').run(t.id);
     changes.push('palavra-passe redefinida');
   }
@@ -879,7 +989,8 @@ route('POST', '/api/admin/users/:id/block', async (ctx) => {
 route('POST', '/api/admin/users/:id/unblock', async (ctx) => {
   auth(ctx, { admin: true });
   const t = targetUser(ctx);
-  db.prepare('UPDATE users SET blocked = 0, blocked_reason = NULL, blocked_until = NULL, failed_attempts = 0, locked_until = NULL WHERE id = ?').run(t.id);
+  db.prepare('UPDATE users SET blocked = 0, blocked_reason = NULL, blocked_until = NULL WHERE id = ?').run(t.id);
+  clearFailures(t.id);
   audit(ctx, 'user_unblock', t.username);
   json(ctx.res, 200, { user: pubUser(getUser(t.id)) });
 });
@@ -887,7 +998,7 @@ route('POST', '/api/admin/users/:id/unblock', async (ctx) => {
 route('POST', '/api/admin/users/:id/unlock', async (ctx) => {
   auth(ctx, { admin: true });
   const t = targetUser(ctx);
-  db.prepare('UPDATE users SET failed_attempts = 0, locked_until = NULL WHERE id = ?').run(t.id);
+  clearFailures(t.id);
   audit(ctx, 'user_unlock', t.username);
   json(ctx.res, 200, { user: pubUser(getUser(t.id)) });
 });
@@ -902,8 +1013,40 @@ route('POST', '/api/admin/users/:id/logout', async (ctx) => {
   json(ctx.res, 200, { ok: true, count: Number(n) });
 });
 
+// Reabrir a janela mostra a mesma chave por confirmar; se mudasse, a entrada já lida na app deixava de servir.
+function pendingTotpSecret(u) {
+  if (u.totp_secret) return sec.decrypt(u.totp_secret);
+  const secret = sec.newTotpSecret();
+  db.prepare('UPDATE users SET totp_secret = ?, totp_last_step = NULL WHERE id = ?').run(sec.encrypt(secret), u.id);
+  return secret;
+}
+
+function newRecoveryCodes(userId) {
+  const codes = sec.newRecoveryCodes();
+  db.prepare('DELETE FROM recovery_codes WHERE user_id = ?').run(userId);
+  const ins = db.prepare('INSERT INTO recovery_codes (user_id, hash) VALUES (?, ?)');
+  for (const c of codes) ins.run(userId, sec.recoveryHash(userId, c));
+  return codes;
+}
+function recoveryLeft(userId) { return db.prepare('SELECT COUNT(*) AS n FROM recovery_codes WHERE user_id = ?').get(userId).n; }
+function useRecoveryCode(u, code) {
+  const hash = sec.recoveryHash(u.id, code);
+  return !!hash && db.prepare('DELETE FROM recovery_codes WHERE user_id = ? AND hash = ?').run(u.id, hash).changes === 1;
+}
+function clear2fa(userId) {
+  db.prepare('UPDATE users SET totp_enabled = 0, totp_secret = NULL, totp_last_step = NULL WHERE id = ?').run(userId);
+  db.prepare('DELETE FROM recovery_codes WHERE user_id = ?').run(userId);
+}
+
+function totpSetupError(u, code) {
+  const skew = sec.totpClockSkew(sec.decrypt(u.totp_secret), code);
+  if (skew == null) return new HttpError(400, 'Código inválido. Apaga da app as entradas antigas desta conta, lê este QR outra vez e usa o código novo.');
+  const min = Math.max(1, Math.round(Math.abs(skew) / 60));
+  return new HttpError(400, `O código está certo, mas o relógio do telemóvel está cerca de ${min} min ${skew < 0 ? 'atrasado' : 'adiantado'}. Ativa a hora automática e tenta outra vez.`);
+}
+
 function totpUri(username, secret) {
-  const label = encodeURIComponent(`:${username}`);
+  const label = encodeURIComponent(`${S().instanceName}:${username}`);
   const issuer = encodeURIComponent(S().instanceName);
   return `otpauth://totp/${label}?secret=${secret}&issuer=${issuer}&algorithm=SHA1&digits=6&period=30`;
 }
@@ -913,8 +1056,7 @@ route('POST', '/api/admin/users/:id/2fa/setup', async (ctx) => {
   auth(ctx, { admin: true });
   const t = targetUser(ctx);
   if (t.totp_enabled) throw new HttpError(400, 'Esta conta já tem 2FA. Repõe-na primeiro.');
-  const secret = sec.newTotpSecret();
-  db.prepare('UPDATE users SET totp_secret = ?, totp_last_step = NULL WHERE id = ?').run(sec.encrypt(secret), t.id);
+  const secret = pendingTotpSecret(t);
   json(ctx.res, 200, { secret, uri: totpUri(t.username, secret) });
 });
 
@@ -925,16 +1067,16 @@ route('POST', '/api/admin/users/:id/2fa/enable', async (ctx) => {
   if (t.totp_enabled) throw new HttpError(400, 'Esta conta já tem 2FA');
   if (!t.totp_secret) throw new HttpError(400, 'Inicia a configuração primeiro');
   const step = sec.verifyTotp(sec.decrypt(t.totp_secret), code, null);
-  if (step == null) throw new HttpError(400, 'Código inválido. Confirma a hora do telemóvel e tenta outra vez.');
+  if (step == null) throw totpSetupError(t, code);
   db.prepare('UPDATE users SET totp_enabled = 1, totp_last_step = ? WHERE id = ?').run(step, t.id);
   audit(ctx, '2fa_admin_setup', t.username);
-  json(ctx.res, 200, { user: pubUser(getUser(t.id)) });
+  json(ctx.res, 200, { recoveryCodes: newRecoveryCodes(t.id), user: pubUser(getUser(t.id)) });
 });
 
 route('POST', '/api/admin/users/:id/reset-2fa', async (ctx) => {
   auth(ctx, { admin: true });
   const t = targetUser(ctx);
-  db.prepare('UPDATE users SET totp_enabled = 0, totp_secret = NULL, totp_last_step = NULL WHERE id = ?').run(t.id);
+  clear2fa(t.id);
   audit(ctx, '2fa_reset', t.username);
   json(ctx.res, 200, { user: pubUser(getUser(t.id)) });
 });
@@ -969,7 +1111,7 @@ route('GET', '/api/admin/audit', async (ctx) => {
       security: ['login_fail', 'login_locked', 'login_blocked', 'lockout', 'rate_limited', 'share_unlock_fail', 'ip_ban', 'ip_unban', 'user_block'],
       files: ['upload', 'download', 'download_zip', 'delete', 'rename', 'move', 'copy', 'mkdir', 'edit'],
       shares: ['share_create', 'share_delete', 'share_download', 'share_unlock_fail'],
-      admin: ['user_create', 'user_update', 'user_delete', 'user_block', 'user_unblock', 'user_unlock', 'user_logout', '2fa_reset', '2fa_admin_setup', 'settings_update', 'ip_ban', 'ip_unban', 'session_revoke'],
+      admin: ['user_create', 'user_update', 'user_delete', 'user_block', 'user_unblock', 'user_unlock', 'user_logout', '2fa_reset', '2fa_admin_setup', 'settings_update', 'app_update', 'ip_ban', 'ip_unban', 'session_revoke'],
     };
     const list = groups[action] || [action];
     where.push(`action IN (${list.map(() => '?').join(',')})`); args.push(...list);
@@ -1004,6 +1146,8 @@ const SETTING_RULES = {
   auditRetentionDays: (v) => Number.isInteger(v) && v >= 1 && v <= 3650 ? v : null,
   require2faForAdmins: (v) => typeof v === 'boolean' ? v : null,
   allowPublicShares: (v) => typeof v === 'boolean' ? v : null,
+  checkUpdates: (v) => typeof v === 'boolean' ? v : null,
+  trashDays: (v) => Number.isInteger(v) && v >= 0 && v <= 365 ? v : null,
 };
 
 route('PUT', '/api/admin/settings', async (ctx) => {
@@ -1021,6 +1165,48 @@ route('PUT', '/api/admin/settings', async (ctx) => {
   settingsCache = null;
   audit(ctx, 'settings_update', changed.join(', '));
   json(ctx.res, 200, { settings: S() });
+});
+
+/* ----------------------------------------------------------- atualizações */
+let installCtx = null;
+const updater = createUpdater({
+  version: VERSION, dataDir: DATA, restart: () => shutdown(75),
+  onInstalled: (v) => { audit(installCtx, 'app_update', `${VERSION} → ${v}`); backup.run(); },
+});
+const autoCheck = () => { if (S().checkUpdates && !updater.isBusy()) updater.check(); };
+setTimeout(autoCheck, 20_000).unref();
+setInterval(autoCheck, 6 * 3600_000).unref();
+
+route('GET', '/api/admin/backup', async (ctx) => {
+  auth(ctx, { admin: true });
+  json(ctx.res, 200, backup.status());
+});
+
+route('POST', '/api/admin/backup', async (ctx) => {
+  auth(ctx, { admin: true });
+  if (!backup.run()) throw new HttpError(500, `A cópia falhou: ${backup.status().error}`);
+  audit(ctx, 'backup');
+  json(ctx.res, 200, backup.status());
+});
+
+route('GET', '/api/admin/update', async (ctx) => {
+  auth(ctx, { admin: true });
+  json(ctx.res, 200, updater.status());
+});
+
+route('POST', '/api/admin/update/check', async (ctx) => {
+  auth(ctx, { admin: true });
+  if (!updater.isBusy()) await updater.check();
+  json(ctx.res, 200, updater.status());
+});
+
+route('POST', '/api/admin/update/install', async (ctx) => {
+  auth(ctx, { admin: true });
+  const { now } = await readJson(ctx.req);
+  if (!updater.supported) throw new HttpError(409, 'Esta instalação ainda não suporta atualizar pelo painel. Atualiza a imagem uma vez à mão.');
+  if (updater.isBusy()) { if (now === true) updater.forceNow(); }
+  else { installCtx = { user: ctx.user, ip: ctx.ip }; updater.install(); }
+  json(ctx.res, 200, updater.status());
 });
 
 route('GET', '/api/admin/bans', async (ctx) => {
@@ -1122,6 +1308,8 @@ async function handle(req, res) {
       }
     }
     loadSession(ctx);
+    if (ctx.session) keepSessionAlive(ctx);
+    if (!p.startsWith('/api/admin/update')) updater.track(req, res);
     const method = req.method === 'HEAD' ? 'GET' : req.method;
     for (const r of routes) {
       if (r.method !== method) continue;
@@ -1174,7 +1362,10 @@ function housekeeping() {
   db.prepare('DELETE FROM audit WHERE ts < ?').run(now - S().auditRetentionDays * 86400_000);
   db.prepare('DELETE FROM ip_bans WHERE until IS NOT NULL AND until < ?').run(now);
   db.prepare('DELETE FROM shares WHERE expires_at IS NOT NULL AND expires_at < ?').run(now - 30 * 86400_000);
+  db.prepare('DELETE FROM login_fails WHERE ts < ? AND (locked_until IS NULL OR locked_until < ?)').run(now - 86400_000, now);
   banCache = null;
+  trash.expire(S().trashDays);
+  backup.daily();
 }
 housekeeping();
 setInterval(housekeeping, 10 * 60_000).unref();
@@ -1189,17 +1380,18 @@ server.listen(PORT, HOST, () => {
   console.log(`\n  ✦ ShareNOUVA em órbita → ${proto}://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}`);
   console.log(`    ficheiros: ${ROOT}`);
   console.log(`    dados:     ${DATA}\n`);
+  process.send?.('ready');
 });
 
 // Graceful stop for docker stop / systemctl stop / Ctrl+C.
 let stopping = false;
+function shutdown(code) {
+  if (stopping) return;
+  stopping = true;
+  server.close(() => { try { db.close(); } catch { /* */ } process.exit(code); });
+  server.closeAllConnections?.();
+  setTimeout(() => process.exit(code), 8000).unref();
+}
 for (const sig of ['SIGTERM', 'SIGINT']) {
-  process.on(sig, () => {
-    if (stopping) return;
-    stopping = true;
-    console.log(`\n  ✦ ${sig} — a aterrar com suavidade…`);
-    server.close(() => { try { db.close(); } catch { /* */ } process.exit(0); });
-    server.closeAllConnections?.();
-    setTimeout(() => process.exit(0), 8000).unref();
-  });
+  process.on(sig, () => { console.log(`\n  ✦ ${sig} — a aterrar com suavidade…`); shutdown(0); });
 }

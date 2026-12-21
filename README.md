@@ -83,6 +83,33 @@ $env:SN_ROOT = "D:\Partilha"; npm start
 `Ctrl+A` seleciona tudo · `Del` elimina · `F2` muda o nome · `Enter` abre · `Backspace` sobe uma pasta · `Esc` limpa a seleção · `Ctrl+S` guarda no editor.
 Arrasta ficheiros ou pastas do computador para os carregar. Arrasta itens para cima de uma pasta, ou para o caminho no topo, para os mover.
 
+## Se perderes o acesso
+
+```bash
+docker exec sharenouva node cli.js contas
+docker exec sharenouva node cli.js repor-palavra-passe admin
+docker exec sharenouva node cli.js repor-2fa admin
+```
+
+## Reciclagem e cópias de segurança
+
+O que eliminares fica 30 dias na **Reciclagem** (muda em Definições). Está numa pasta escondida, `.sharenouva-lixo`, no
+mesmo disco dos ficheiros.
+
+As contas, permissões e definições são copiadas uma vez por dia para `/data/backups` (guarda as últimas 14). Para as pôr
+noutro disco, define `SN_BACKUP_DIR`. As cópias **não incluem os ficheiros partilhados**. Para repor uma: para o
+container, apaga `sharenouva.db-wal` e `sharenouva.db-shm` em `/data`, copia o ficheiro escolhido para `sharenouva.db` e
+o `secret.key` que está ao lado dele, e volta a arrancar.
+
+## Atualizar
+
+No painel de administração, carrega em **Atualizar**. O ShareNOUVA descarrega a versão nova das Releases do GitHub,
+confere a assinatura, espera que as transferências acabem e reinicia sozinho. Se a versão nova não arrancar, volta à
+anterior. Não precisa de acesso ao Docker. A procura automática (de 6 em 6 horas) desliga-se em Definições.
+
+Publicar uma versão: muda `version` no `package.json`, corre `node tools/release.mjs build` e cria uma Release `vX.Y.Z`
+com os dois ficheiros de `dist/`. A chave de assinatura fica só no PC de quem publica.
+
 ## Licença
 
 [MIT](LICENSE)
