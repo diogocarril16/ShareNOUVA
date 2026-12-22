@@ -17,6 +17,7 @@ const sec = require('./lib/security');
 const F = require('./lib/files');
 const { createUpdater } = require('./lib/updater');
 const { createTrash } = require('./lib/trash');
+const { iconFor } = require('./lib/icons');
 const { createBackup } = require('./lib/backup');
 const { HttpError, json, readJson, parseCookies, sha256, safeEqual, RateLimiter } = require('./lib/util');
 
@@ -447,6 +448,15 @@ function isResume(req) {
   const m = /^bytes=(\d*)-/.exec(String(req.headers.range || ''));
   return !!m && m[1] !== '0';
 }
+
+// Ícone do jogo/programa que está numa pasta (ou de um .exe). 204 = não tem, fica o ícone normal.
+route('GET', '/api/icon', async (ctx) => {
+  const u = auth(ctx);
+  const { full } = await F.resolveIn(userRoot(u), ctx.url.searchParams.get('path'));
+  const ico = await iconFor(full);
+  ctx.res.writeHead(ico ? 200 : 204, { 'Cache-Control': 'private, max-age=3600', ...(ico && { 'Content-Type': 'image/x-icon', 'Content-Length': ico.length }) });
+  ctx.res.end(ico || undefined);
+});
 
 route('GET', '/api/zip', async (ctx) => {
   const u = auth(ctx);

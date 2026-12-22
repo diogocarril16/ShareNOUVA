@@ -375,9 +375,19 @@ function renderItems() {
 
 function typeIcon(it, size = 22) { return icon(TYPE_ICON[it.type] || 'file', size); }
 
+/** Pastas de jogos/programas e ficheiros .exe: mostra o ícone verdadeiro por cima do normal, se existir. */
+function appIcon(host, it) {
+  if (!it.isDir && !/\.exe$/i.test(it.name)) return;
+  const img = h('img', { class: 'app-ic', alt: '', loading: 'lazy', decoding: 'async', src: `/api/icon?path=${enc(it.path)}&v=${Math.round(it.mtime)}` });
+  img.addEventListener('load', () => host.classList.add('has-app-ic'));
+  img.addEventListener('error', () => img.remove());
+  host.append(img);
+}
+
 function cardFor(it, i) {
   const thumb = h('div', { class: `thumb t-${it.type}` }, typeIcon(it, 54));
   thumb.firstChild.classList.add('big');
+  appIcon(thumb, it);
   if (it.type === 'image' && it.size < 25 * 1024 * 1024) {
     const img = h('img', { alt: '', loading: 'lazy', decoding: 'async', src: `/api/download?inline=1&path=${enc(it.path)}` });
     img.addEventListener('load', () => { img.classList.add('ok'); thumb.firstChild.remove?.(); thumb.querySelector('svg')?.remove(); });
@@ -402,8 +412,10 @@ function listTable(list) {
   };
   const tbody = h('tbody');
   for (const it of list) {
+    const ficon = h('div', { class: `ficon t-${it.type}` }, typeIcon(it, 19));
+    appIcon(ficon, it);
     const tr = h('tr', { class: 'row-file', tabindex: '0', 'data-path': it.path },
-      h('td', null, h('div', { class: 'fname' }, h('div', { class: `ficon t-${it.type}` }, typeIcon(it, 19)), h('span', { title: it.name }, it.name))),
+      h('td', null, h('div', { class: 'fname' }, ficon, h('span', { title: it.name }, it.name))),
       h('td', { class: 'dim hide-sm' }, state.search ? parentOf(it.path) : (it.isDir ? 'Pasta' : (it.type === 'file' ? 'Ficheiro' : it.type))),
       h('td', { class: 'dim' }, it.isDir ? '—' : fmtSize(it.size)),
       h('td', { class: 'dim hide-sm' }, fmtDate(it.mtime)),
