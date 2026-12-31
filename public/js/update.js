@@ -1,5 +1,5 @@
 /* Atualização com um clique (só administradores). O trabalho é todo feito no servidor. */
-import { h, clear, icon, api, toast, fmtRel } from './core.js';
+import { h, clear, icon, api, toast, fmtRel, section } from './core.js';
 
 const hosts = new Set();      // sítios onde o estado é mostrado (barra lateral e Definições)
 let st = null, timer = null, from = null, target = null, lostAt = 0;
@@ -75,7 +75,7 @@ export function updateBadge() {
     if (!st) return;
     if (running()) el.append(h('div', { class: 'upd-side is-busy', role: 'status' }, icon('refresh', 15), label()));
     else if (st.available && st.supported) el.append(h('button', { class: 'upd-side is-new', type: 'button', onclick: update }, icon('sparkle', 15), `Atualizar para a ${st.latest}`));
-    else el.append(h('a', { class: 'upd-side', href: '#/admin/settings' }, `Versão ${st.current}`));
+    else el.append(h('a', { class: 'upd-side', href: '#/admin/settings/sistema' }, `Versão ${st.current}`));
   });
 }
 
@@ -98,6 +98,6 @@ export function updatePanel(autoSwitch) {
       now && st.phase === 'waiting' && st.transfers
         ? h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: () => api('POST', '/api/admin/update/install', { now: true }).catch((e) => toast(e.message, 'error')) }, 'Não esperar') : null));
   });
-  return h('div', { class: 'panel panel-pad' }, h('h3', null, icon('refresh'), 'Atualizações'),
-    h('p', { class: 'desc' }, 'Um clique e fica feito. Espera que as transferências acabem antes de reiniciar.'), body, autoSwitch);
+  body.className = 'sec-pad';
+  return section('refresh', 'Atualizações', 'Um clique e fica feito. Espera que as transferências acabem antes de reiniciar.', body, autoSwitch);
 }

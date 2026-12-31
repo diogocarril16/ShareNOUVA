@@ -155,6 +155,7 @@ export async function api(method, url, body, opts = {}) {
   if (!r.ok) {
     const err = Object.assign(new Error(data?.error || `Erro ${r.status}`), { status: r.status, code: data?.code });
     if (r.status === 401 && err.code === 'AUTH' && !opts.quiet && session.onAuthLost) session.onAuthLost();
+    if (err.code === 'IP_BANNED' && !opts.quiet && session.onAuthLost) session.onAuthLost(err.message);
     if (r.status === 403 && ['PASSWORD_CHANGE_REQUIRED', 'TOTP_REQUIRED'].includes(err.code) && session.onPending) session.onPending();
     throw err;
   }
@@ -360,4 +361,23 @@ export function starfield(canvas) {
   });
   resize();
   raf = requestAnimationFrame(frame);
+}
+
+/** Tempo que falta, curto: "2 min", "1 h 10 min". */
+export function fmtLeft(secs) {
+  if (!Number.isFinite(secs)) return '';
+  if (secs < 60) return `${Math.max(1, Math.round(secs))} s`;
+  const m = Math.round(secs / 60);
+  return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60} min` : ''}`;
+}
+
+/** Secção de página: título e explicação à esquerda, painel com o conteúdo à direita (empilha em ecrãs estreitos). */
+export function section(ic, title, desc, ...body) {
+  return h('section', { class: 'sec' },
+    h('div', { class: 'sec-head' }, h('h3', null, icon(ic, 18), title), desc ? h('p', null, desc) : null),
+    h('div', { class: 'panel sec-body' }, ...body));
+}
+/** Linha de definição: texto à esquerda, controlo à direita. */
+export function setRow(label, hint, control, tag = 'label') {
+  return h(tag, { class: 'set-row' }, h('span', { class: 'set-txt' }, h('b', null, label), hint ? h('small', null, hint) : null), h('span', { class: 'set-ctl' }, control));
 }

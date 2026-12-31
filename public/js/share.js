@@ -81,17 +81,17 @@ async function loadDir(p, host) {
   for (const it of items) {
     const path = join(it.name);
     tbody.append(h('tr', { class: 'row-file', onclick: () => { if (it.isDir) loadDir(path, host); } },
-      h('td', null, h('div', { class: 'fname' }, h('div', { class: `ficon t-${it.type}` }, icon(TYPE_ICON[it.type] || 'file', 18)), h('span', null, it.name))),
+      h('td', null, h('div', { class: 'fname' }, h('div', { class: `ficon t-${it.type}` }, icon(TYPE_ICON[it.type] || 'file', 18)), h('span', { title: it.name }, it.name))),
       h('td', { class: 'dim' }, it.isDir ? '—' : fmtSize(it.size)),
       h('td', { class: 'dim hide-sm' }, fmtDate(it.mtime)),
       h('td', { class: 'actions' },
-        h('a', { class: 'btn btn-sm', href: it.isDir ? `${base}/zip?path=${enc(path)}` : `${base}/download?path=${enc(path)}`, onclick: (e) => e.stopPropagation(), style: { textDecoration: 'none' } },
-          icon('download', 14), it.isDir ? 'ZIP' : 'Transferir'))));
+        h('a', { class: 'btn btn-sm', href: it.isDir ? `${base}/zip?path=${enc(path)}` : `${base}/download?path=${enc(path)}`, onclick: (e) => e.stopPropagation(), title: `Transferir ${it.name}`, 'aria-label': `Transferir ${it.name}`, style: { textDecoration: 'none' } },
+          icon('download', 14), it.isDir ? 'ZIP' : h('span', { class: 'hide-sm' }, 'Transferir')))));
   }
   if (!items.length) tbody.append(h('tr', null, h('td', { colspan: '4', class: 'dim', style: { textAlign: 'center', padding: '30px' } }, 'Pasta vazia')));
   clear(host).append(
     h('p', { class: 'muted-p' }, cwd !== '/' ? h('span', { class: 'code' }, cwd) : null),
-    h('div', { class: 'panel' }, h('div', { class: 'table-wrap' }, h('table', { class: 'table' },
+    h('div', { class: 'panel' }, h('div', { class: 'table-wrap' }, h('table', { class: 'table names' },
       h('thead', null, h('tr', null, h('th', null, 'Nome'), h('th', null, 'Tamanho'), h('th', { class: 'hide-sm' }, 'Modificado'), h('th'))), tbody))));
 }
 

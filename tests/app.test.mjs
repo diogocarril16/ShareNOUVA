@@ -1,6 +1,7 @@
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -130,4 +131,82 @@ test('cópias: automática ao arrancar, a pedido e utilizável; a reciclagem exp
   await new Promise((r) => setTimeout(r, 500));
   assert.deepEqual(a.sql('SELECT path FROM trash').map((r) => r.path), ['/recente.txt']);
   assert.equal(fs.readdirSync(path.join(a.files, '.sharenouva-lixo')).length, 1);
+});
+
+test('só os administradores podem ver, procurar ou instalar atualizações', async () => {
+  await user('normal');
+  const c = a.client('10.7.0.1'), anon = a.client('10.7.0.2');
+  await c.login('normal', PW);
+  for (const [m, url] of [['GET', '/api/admin/update'], ['POST', '/api/admin/update/check'], ['POST', '/api/admin/update/install']]) {
+    const body = m === 'POST' ? {} : undefined;
+    assert.equal((await c.req(m, url, body)).status, 403, url);
+    assert.equal((await anon.req(m, url, body)).status, 401, url);
+  }
+  assert.equal((await admin.req('GET', '/api/admin/update')).status, 200);
+});
+
+test('terminar sessões: só o admin, corta a transferência e pode bloquear o IP durante um tempo', async () => {
+  await user('ana', { perms: { download: true } }); await user('rui');
+  const fd = fs.openSync(path.join(a.files, 'ana', 'grande.bin'), 'w'); fs.ftruncateSync(fd, 400 * 1024 * 1024); fs.closeSync(fd);
+  const ana = a.client('10.8.0.1'), rui = a.client('10.8.0.1'), fora = a.client('10.8.0.2');
+  await ana.login('ana', PW); await rui.login('rui', PW); await fora.login('rui', PW);
+  const list = async () => (await admin.req('GET', '/api/admin/sessions')).body.sessions;
+  const sid = async (u, ip) => (await list()).find((s) => s.username === u && s.ip === ip)?.id;
+
+  // Uma conta normal não termina sessões, nem as próprias.
+  const own = await sid('rui', '10.8.0.2');
+  assert.equal((await rui.req('POST', `/api/admin/sessions/${own}/end`, {})).status, 403);
+  assert.equal((await rui.req('DELETE', `/api/me/sessions/${own}`)).status, 404);
+  assert.equal((await fora.req('GET', '/api/me')).status, 200);
+
+  // Só terminar: a transferência a meio é cortada, mas a pessoa pode voltar a entrar.
+  const cut = new Promise((ok, fail) => {
+    const r = http.get(a.base + '/api/download?path=/grande.bin', { headers: { cookie: ana.cookie, 'x-forwarded-for': '10.8.0.1' } }, (res) => {
+      res.once('data', () => { res.pause(); ok({ res, closed: new Promise((d) => { res.once('close', () => d(res.complete)); res.on('error', () => {}); }) }); });
+    });
+    r.on('error', fail);
+  });
+  const dl = await cut;
+  assert.equal((await list()).find((s) => s.username === 'ana').transfers, 1);
+  assert.equal((await admin.req('POST', `/api/admin/sessions/${await sid('ana', '10.8.0.1')}/end`, {})).status, 200);
+  dl.res.resume();
+  assert.equal(await dl.closed, false);
+  assert.equal((await ana.req('GET', '/api/me')).status, 401);
+  assert.equal((await ana.login('ana', PW)).status, 200);
+
+  // Com bloqueio: ninguém entra a partir desse IP, seja qual for a conta; dos outros IPs entra-se na mesma.
+  const end = (id, minutes) => admin.req('POST', `/api/admin/sessions/${id}/end`, { minutes });
+  assert.equal((await end(await sid('ana', '10.8.0.1'), -5)).status, 400);
+  assert.equal((await end(await sid('ana', '10.8.0.1'), 60)).body.ended, 2);
+  assert.match((await ana.login('ana', PW)).body.error, /bloqueado/);
+  assert.equal((await rui.login('rui', PW)).body.code, 'IP_BANNED');
+  assert.equal((await rui.req('GET', '/')).status, 403);
+  assert.equal((await fora.req('GET', '/api/me')).status, 200);
+  assert.equal((await a.client('10.8.0.3').login('ana', PW)).status, 200);
+  const ban = (await admin.req('GET', '/api/admin/bans')).body.bans.find((b) => b.ip === '10.8.0.1');
+  assert.ok(Math.abs(ban.until - Date.now() - 3600_000) < 60_000);
+  await admin.req('DELETE', '/api/admin/bans/10.8.0.1');
+  assert.equal((await rui.login('rui', PW)).status, 200);
+
+  // Acaba sozinho.
+  assert.equal((await end(await sid('rui', '10.8.0.1'), 1)).status, 200);
+  assert.equal((await rui.login('rui', PW)).status, 403);
+  a.sql("UPDATE ip_bans SET until = ? WHERE ip = '10.8.0.1'", Date.now() - 1);
+  await admin.req('DELETE', '/api/admin/bans/0.0.0.0');   // obriga a reler a lista
+  assert.equal((await rui.login('rui', PW)).status, 200);
+
+  // IPv6: bloqueia a rede /64, senão bastava mudar de endereço.
+  const v6 = a.client('2001:db8:1:2::5'); await v6.login('ana', PW);
+  assert.equal((await end(await sid('ana', '2001:db8:1:2::5'), 15)).status, 200);
+  assert.equal((await a.client('2001:db8:1:2::99').login('ana', PW)).status, 403);
+  assert.equal((await admin.req('DELETE', '/api/admin/bans/' + encodeURIComponent('2001:db8:1:2::/64'))).status, 200);
+  assert.equal((await a.client('2001:db8:1:2::99').login('ana', PW)).status, 200);
+  assert.match((await a.client('::1').login('ana', PW)).body.ok ? 'ok' : 'erro', /ok/);
+
+  // O admin não se tranca a si próprio.
+  const mine = (await list()).find((s) => s.current);
+  assert.equal((await end(mine.id, 0)).status, 400);
+  await a.client(mine.ip).login('ana', PW);
+  assert.match((await end(await sid('ana', mine.ip), 60)).body.error, /mesmo IP/);
+  assert.equal((await admin.req('GET', '/api/me')).status, 200);
 });

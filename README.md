@@ -72,9 +72,9 @@ $env:SN_ROOT = "D:\Partilha"; npm start
 
 ## Administração
 
-- **Painel de comando**: utilizadores, sessões, falhas nas últimas 24h, disco usado e contas que precisam de atenção.
-- **Utilizadores**: criar e editar contas, presets de permissões, pasta raiz, bloquear (com motivo e duração), destrancar, terminar sessões, repor a 2FA, redefinir a palavra-passe e eliminar.
-- **Sessões ativas**: ver e terminar qualquer sessão.
+- **Painel de comando**: transferências em direto (quem, o quê, velocidade e quanto falta), sessões, falhas nas últimas 24h, espaço em cada disco, com aviso quando está quase cheio, e contas que precisam de atenção.
+- **Utilizadores**: criar e editar contas, presets de permissões, pasta raiz, limite de espaço, bloquear (com motivo e duração), destrancar, terminar sessões, repor a 2FA, redefinir a palavra-passe e eliminar.
+- **Sessões ativas**: ver quem está ligado (e a transferir) e terminar qualquer sessão, com a opção de bloquear também o IP durante algum tempo, seja qual for a conta. Só os administradores terminam sessões.
 - **Auditoria**: filtros por segurança, entradas, ficheiros, links e administração.
 - **Definições**: política de bloqueio, palavras-passe, 2FA obrigatória para admins, duração das sessões, limite de upload, links públicos e bans de IP.
 
@@ -82,6 +82,9 @@ $env:SN_ROOT = "D:\Partilha"; npm start
 
 `Ctrl+A` seleciona tudo · `Del` elimina · `F2` muda o nome · `Enter` abre · `Backspace` sobe uma pasta · `Esc` limpa a seleção · `Ctrl+S` guarda no editor.
 Arrasta ficheiros ou pastas do computador para os carregar. Arrasta itens para cima de uma pasta, ou para o caminho no topo, para os mover.
+
+Os envios vão aos bocados e **retomam sozinhos** se a rede falhar ou o servidor reiniciar. Se fechares a página a meio,
+volta a escolher o mesmo ficheiro na mesma pasta e continua de onde ficou. O que ninguém retomar é apagado ao fim de 7 dias.
 
 ## Se perderes o acesso
 
@@ -109,6 +112,8 @@ anterior. Não precisa de acesso ao Docker. A procura automática (de 6 em 6 hor
 
 Publicar uma versão: muda `version` no `package.json`, corre `node tools/release.mjs build` e cria uma Release `vX.Y.Z`
 com os dois ficheiros de `dist/`. A chave de assinatura fica só no PC de quem publica.
+Para ter uma cópia protegida por palavra-passe (por exemplo, numa pen): `node tools/release.mjs export <ficheiro>`.
+Noutro PC, `node tools/release.mjs import <ficheiro>` repõe-a.
 
 ## Licença
 

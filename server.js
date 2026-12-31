@@ -16,6 +16,7 @@ const { open, DEFAULT_SETTINGS } = require('./lib/db');
 const sec = require('./lib/security');
 const F = require('./lib/files');
 const { createUpdater } = require('./lib/updater');
+const { createTransfers } = require('./lib/transfers');
 const { createTrash } = require('./lib/trash');
 const { iconFor } = require('./lib/icons');
 const { createBackup } = require('./lib/backup');
@@ -140,7 +141,7 @@ function pubUser(u) {
     perms: userPerms(u), blocked, blockedReason: blocked ? u.blocked_reason : null, blockedUntil: blocked ? u.blocked_until : null,
     locked: !!(u.locked_until && u.locked_until > now), lockedUntil: u.locked_until && u.locked_until > now ? u.locked_until : null,
     failedAttempts: u.failed_attempts, mustChangePassword: !!u.must_change_pw && !u.lock_pw, passwordManaged: !!u.lock_pw, totpEnabled: !!u.totp_enabled,
-    require2fa: !!u.require_2fa, needs2fa: needs2fa(u), totpManaged: !!u.lock_2fa, recoveryLeft: u.totp_enabled ? recoveryLeft(u.id) : 0,
+    require2fa: !!u.require_2fa, needs2fa: needs2fa(u), totpManaged: !!u.lock_2fa, quotaMB: u.quota_mb, recoveryLeft: u.totp_enabled ? recoveryLeft(u.id) : 0,
     createdAt: u.created_at, lastLogin: u.last_login, lastIp: u.last_ip,
   };
 }
@@ -184,9 +185,39 @@ function loadSession(ctx) {
     db.prepare('DELETE FROM sessions WHERE user_id = ?').run(s.user_id);
     return;
   }
-  if (now - s.last_seen > 30_000) db.prepare('UPDATE sessions SET last_seen = ?, ip = ? WHERE id = ?').run(now, ctx.ip, s.id);
+  // A lista de transferências atualiza-se sozinha: não conta como atividade de quem a tem aberta.
+  if (now - s.last_seen > 30_000 && ctx.url.pathname !== '/api/admin/transfers') db.prepare('UPDATE sessions SET last_seen = ?, ip = ? WHERE id = ?').run(now, ctx.ip, s.id);
   ctx.session = s;
   ctx.user = u;
+}
+
+/* Pedidos a decorrer, para se poder cortar as transferências de quem fica sem acesso. */
+const inFlight = new Set();
+function trackRequest(ctx) {
+  inFlight.add(ctx);
+  ctx.res.once('close', () => inFlight.delete(ctx));
+}
+function cutRequests(match) { for (const c of [...inFlight]) if (match(c)) c.req.socket.destroy(); }
+const transfers = createTransfers();
+/** Regista um download na lista "a transferir agora", assim que se sabe o tamanho. */
+function trackDownload(ctx, name, username) {
+  const { res } = ctx, writeHead = res.writeHead;
+  res.writeHead = function (status, headers) {
+    const total = +headers?.['Content-Length'] || 0;
+    if ((status === 200 || status === 206) && total > 0 && ctx.req.method === 'GET') {
+      const m = /^bytes (\d+)-\d+\/(\d+)$/.exec(headers['Content-Range'] || '');
+      transfers.begin(ctx, { kind: 'download', name, username, offset: m ? +m[1] : 0, total: m ? +m[2] : total });
+    }
+    return writeHead.apply(res, arguments);
+  };
+}
+
+/** Apaga as sessões que respeitam a condição e corta logo o que estiverem a transferir. */
+function endSessions(where, ...args) {
+  const ids = new Set(db.prepare(`SELECT id FROM sessions WHERE ${where}`).all(...args).map((r) => r.id));
+  db.prepare(`DELETE FROM sessions WHERE ${where}`).run(...args);
+  cutRequests((c) => c.session && ids.has(c.session.id));
+  return ids.size;
 }
 
 /** Uma transferência em curso conta como atividade: a sessão não expira enquanto houver bytes a passar. */
@@ -403,20 +434,13 @@ route('POST', '/api/me/2fa/disable', async (ctx) => {
 });
 
 function sessionRow(s, currentId) {
-  return { id: s.id, userId: s.user_id, username: s.username, ip: s.ip, ua: s.ua, createdAt: s.created_at, lastSeen: s.last_seen, expiresAt: s.expires_at, current: s.id === currentId };
+  return { id: s.id, userId: s.user_id, username: s.username, transfers: transfers.countFor(s.id), ip: s.ip, ua: s.ua, createdAt: s.created_at, lastSeen: s.last_seen, expiresAt: s.expires_at, current: s.id === currentId };
 }
 
 route('GET', '/api/me/sessions', async (ctx) => {
   const u = auth(ctx);
   const rows = db.prepare('SELECT * FROM sessions WHERE user_id = ? ORDER BY last_seen DESC').all(u.id);
   json(ctx.res, 200, { sessions: rows.map((s) => sessionRow(s, ctx.session.id)) });
-});
-
-route('DELETE', '/api/me/sessions/:id', async (ctx) => {
-  const u = auth(ctx);
-  db.prepare('DELETE FROM sessions WHERE id = ? AND user_id = ?').run(intOr(ctx.params.id, 0), u.id);
-  audit(ctx, 'session_revoke', u.username, `sessão #${ctx.params.id}`);
-  json(ctx.res, 200, { ok: true });
 });
 
 /* ================================================================== FILES */
@@ -439,6 +463,7 @@ route('GET', '/api/download', async (ctx) => {
   const inline = ctx.url.searchParams.get('inline') === '1';
   if (!inline) need(u, 'download');
   const { full, rel } = await F.resolveIn(userRoot(u), ctx.url.searchParams.get('path'));
+  if (!inline) trackDownload(ctx, rel);
   const fullDl = await F.sendFile(ctx.req, ctx.res, full, { inline });
   if (!inline && fullDl) audit(ctx, 'download', rel);
 });
@@ -472,6 +497,7 @@ route('GET', '/api/zip', async (ctx) => {
   const entries = await F.collectZipEntries(sources);
   const zipName = (sources.length === 1 ? sources[0].name : 'sharenouva') + '.zip';
   if (!isResume(ctx.req)) audit(ctx, 'download_zip', paths.join(', '));
+  trackDownload(ctx, zipName);
   await F.streamZip(ctx.req, ctx.res, entries, zipName);
 });
 
@@ -498,49 +524,166 @@ route('PUT', '/api/text', async (ctx) => {
   json(ctx.res, 200, { ok: true, mtime: (await fsp.stat(full)).mtimeMs });
 });
 
-route('PUT', '/api/upload', async (ctx) => {
+/* ------------------------------------------------------------ espaço */
+const usageByRoot = new Map();
+/** Quanto ocupa o espaço de uma conta: a pasta raiz dela mais o que ela tem na reciclagem. */
+async function usedBy(u) {
+  const root = userRoot(u), key = `${u.id}:${root}`, hit = usageByRoot.get(key);
+  if (hit && Date.now() - hit.at < 60_000) return hit;
+  let value = await dirSize(root, undefined, true);
+  for (const r of db.prepare('SELECT * FROM trash WHERE user_id = ?').all(u.id)) {
+    if (!F.within(root, path.resolve(ROOT, '.' + r.path))) continue;
+    value += r.is_dir ? await dirSize(path.resolve(ROOT, '.' + r.store)) : r.size || 0;
+  }
+  const fresh = { at: Date.now(), value };
+  usageByRoot.set(key, fresh);
+  return fresh;
+}
+const freeOf = async (dir) => { try { const sf = await fsp.statfs(dir); return sf.bavail * sf.bsize; } catch { return Infinity; } };
+const DISK_RESERVE = 256 * 1024 * 1024;
+
+/** Recusa antes de começar o que não ia caber. `tmp` é o upload em causa, para não se contar a si próprio. */
+async function checkSpace(u, dirFull, need, tmp = '') {
+  if (need <= 0) return;
+  if (need + DISK_RESERVE > await freeOf(dirFull)) throw new HttpError(507, 'O disco do servidor não tem espaço para isto', 'DISK_FULL');
+  if (!u.quota_mb) return;
+  const pending = db.prepare('SELECT COALESCE(SUM(size - received), 0) AS n FROM uploads WHERE user_id = ? AND tmp <> ? AND updated_at > ?').get(u.id, tmp, Date.now() - 600_000).n;
+  const quota = u.quota_mb * 1024 * 1024;
+  if ((await usedBy(u)).value + pending + need > quota) throw new HttpError(413, `Não cabe no teu limite de ${+(u.quota_mb / 1024).toFixed(1)} GB`, 'QUOTA');
+}
+
+route('GET', '/api/me/usage', async (ctx) => {
+  const u = auth(ctx);
+  json(ctx.res, 200, { quota: u.quota_mb * 1024 * 1024, used: u.quota_mb ? (await usedBy(u)).value : null });
+});
+
+/* ------------------------------------------------------------ upload */
+/*
+ * O browser envia o ficheiro aos bocados e o servidor vai juntando num temporário escondido, na pasta de destino.
+ * Se a ligação cair, o que já chegou fica guardado e o envio continua daí, mesmo depois de fechar a página:
+ * o nome do temporário depende da conta, do destino, do tamanho e da data do ficheiro.
+ */
+const uploading = new Map();   // temporário → pedido que está a escrever nele
+const finished = new Map();    // temporário → quando acabou (a última resposta pode perder-se pelo caminho)
+const PARTIAL_DAYS = 7;
+
+async function uploadTarget(ctx, { create = false } = {}) {
   const u = auth(ctx);
   need(u, 'upload');
-  const max = S().maxUploadMB * 1024 * 1024;
-  const len = intOr(ctx.req.headers['content-length'], -1);
-  if (len > max) throw new HttpError(413, `Ficheiro maior que o limite de ${S().maxUploadMB} MB`);
-  const overwrite = ctx.url.searchParams.get('overwrite') === '1';
-  const segs = String(ctx.url.searchParams.get('name') || '').replace(/\\/g, '/').split('/').filter(Boolean);
+  const sp = ctx.url.searchParams;
+  const size = intOr(sp.get('size'), -1), mtime = intOr(sp.get('mtime'), 0);
+  const segs = String(sp.get('name') || '').replace(/\\/g, '/').split('/').filter(Boolean);
   if (!segs.length || segs.length > 32 || !segs.every(F.validName)) throw new HttpError(400, 'Nome de ficheiro inválido');
-  const { root, rel: dirRel } = await dirOf(u, ctx.url.searchParams.get('dir') || '/');
+  const { root, rel: dirRel } = await dirOf(u, sp.get('dir') || '/');
   let cur = dirRel;
   for (const s of segs.slice(0, -1)) {
     cur = F.joinRel(cur, s);
+    if (!create) continue;
     const r = await F.resolveIn(root, cur, { mustExist: false });
     await fsp.mkdir(r.full).catch((e) => { if (e.code !== 'EEXIST') throw e; });
   }
   const target = await F.resolveIn(root, F.joinRel(cur, segs[segs.length - 1]), { mustExist: false });
-  const existing = await fsp.stat(target.full).catch(() => null);
-  if (existing) {
-    if (existing.isDirectory()) throw new HttpError(409, 'Já existe uma pasta com esse nome', 'EXISTS');
-    if (!overwrite) throw new HttpError(409, 'Já existe um ficheiro com esse nome', 'EXISTS');
-    need(u, 'delete');
-  }
-  const tmp = path.join(path.dirname(target.full), `.${crypto.randomBytes(6).toString('hex')}${F.TMP_SUFFIX}`);
-  let bytes = 0;
+  const id = size < 0 ? crypto.randomBytes(12).toString('hex') : sha256([u.id, target.full, size, mtime].join('\0')).slice(0, 24);
+  return { u, target, size, tmp: path.join(path.dirname(target.full), `.${id}${F.TMP_SUFFIX}`) };
+}
+const sizeOf = async (full) => (await fsp.stat(full).catch(() => null))?.size ?? 0;
+
+const alreadyIn = async (t) => finished.has(t.tmp) && (await fsp.stat(t.target.full).catch(() => null))?.size === t.size;
+
+/** Um só pedido escreve em cada temporário: o mais recente fica com ele (o anterior é uma ligação que já morreu). */
+async function takeUpload(tmp, ctx) {
+  for (let prev; (prev = uploading.get(tmp));) { prev.ctx.req.socket.destroy(); await prev.done; }
+  let release;
+  const done = new Promise((r) => { release = r; });
+  uploading.set(tmp, { ctx, done });
+  return () => { uploading.delete(tmp); release(); };
+}
+async function dropPartial(tmp) {
+  await fsp.rm(tmp, { force: true }).catch(() => {});
+  db.prepare('DELETE FROM uploads WHERE tmp = ?').run(tmp);
+}
+
+// Quanto já cá está deste ficheiro.
+route('GET', '/api/upload', async (ctx) => {
+  let t;
+  try { t = await uploadTarget(ctx); } catch (e) { if (e.status === 404) return json(ctx.res, 200, { offset: 0 }); throw e; }
+  json(ctx.res, 200, await alreadyIn(t) ? { done: true, offset: t.size } : { offset: t.size < 0 ? 0 : await sizeOf(t.tmp) });
+});
+
+// Cancelar: apaga o que já tinha chegado.
+route('DELETE', '/api/upload', async (ctx) => {
+  const { tmp } = await uploadTarget(ctx);
+  const release = await takeUpload(tmp, ctx);
+  try { await dropPartial(tmp); } finally { release(); }
+  usageByRoot.clear();
+  json(ctx.res, 200, { ok: true });
+});
+
+route('PUT', '/api/upload', async (ctx) => {
+  const { u, target, size, tmp } = await uploadTarget(ctx, { create: true });
+  const sp = ctx.url.searchParams, resumable = size >= 0;
+  const max = S().maxUploadMB * 1024 * 1024;
+  const len = intOr(ctx.req.headers['content-length'], -1);
+  const offset = resumable ? intOr(sp.get('offset'), 0) : 0;
+  const tooBig = () => new HttpError(413, `Ficheiro maior que o limite de ${S().maxUploadMB} MB`);
+  if (size > max || len > max) throw tooBig();
+  if (offset < 0 || (resumable && offset + Math.max(0, len) > size)) throw new HttpError(400, 'Envio inválido');
+  const release = await takeUpload(tmp, ctx);
   try {
-    await pipeline(ctx.req, new Transform({
-      transform(c, _e, cb) {
-        bytes += c.length;
-        if (bytes > max) cb(new HttpError(413, `Ficheiro maior que o limite de ${S().maxUploadMB} MB`));
-        else cb(null, c);
-      },
-    }), fs.createWriteStream(tmp, { flags: 'wx', highWaterMark: F.IO_CHUNK }));
-    if (len >= 0 && bytes !== len) throw new HttpError(400, 'Envio incompleto');
+    if (offset > 0 && await alreadyIn({ tmp, target, size })) return json(ctx.res, 200, { ok: true, path: target.rel, complete: true });
+    const conflict = async () => {
+      const st = await fsp.stat(target.full).catch(() => null);
+      if (st?.isDirectory()) throw new HttpError(409, 'Já existe uma pasta com esse nome', 'EXISTS');
+      if (st && sp.get('overwrite') !== '1') throw new HttpError(409, 'Já existe um ficheiro com esse nome', 'EXISTS');
+      if (st) need(u, 'delete');
+      return st;
+    };
+    await conflict();
+    const have = offset > 0 ? await sizeOf(tmp) : 0;
+    if (have !== offset) return json(ctx.res, 409, { error: 'O envio continua noutro ponto', code: 'OFFSET', offset: have });
+    await checkSpace(u, path.dirname(tmp), (resumable ? size : Math.max(0, len)) - offset, tmp);
+    const mark = (received) => db.prepare(`INSERT INTO uploads (tmp, user_id, size, received, updated_at) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(tmp) DO UPDATE SET received = excluded.received, updated_at = excluded.updated_at`).run(tmp, u.id, Math.max(size, 0), received, Date.now());
+    mark(offset);
+    finished.delete(tmp);
+    const live = transfers.begin(ctx, { kind: 'upload', name: target.rel, total: resumable ? size : Math.max(0, len), offset, key: tmp });
+    const usage = usageByRoot.get(`${u.id}:${userRoot(u)}`);
+    let bytes = 0;
+    try {
+      await pipeline(ctx.req, new Transform({
+        transform(c, _e, cb) {
+          bytes += c.length; live.add(c.length);
+          if (usage) usage.value += c.length;
+          if (offset + bytes > (resumable ? size : max)) cb(resumable ? new HttpError(400, 'Envio inválido') : tooBig());
+          else cb(null, c);
+        },
+      }), fs.createWriteStream(tmp, { flags: offset ? 'a' : 'w', highWaterMark: F.IO_CHUNK }));
+      if (len >= 0 && bytes !== len) throw new HttpError(400, 'Envio incompleto');
+    } catch (e) {
+      if (!resumable || e instanceof HttpError) await dropPartial(tmp); else mark(await sizeOf(tmp));
+      throw e;
+    }
+    if (resumable && offset + bytes < size) {
+      mark(offset + bytes);
+      return json(ctx.res, 200, { ok: true, offset: offset + bytes });
+    }
+    const existing = await conflict();
     if (existing && S().trashDays > 0) await trash.put(target.full, u);   // a versão substituída fica na reciclagem
     await fsp.rename(tmp, target.full);
-  } catch (e) {
-    await fsp.rm(tmp, { force: true }).catch(() => {});
-    throw e;
-  }
-  audit(ctx, 'upload', target.rel, `${bytes} bytes${existing ? ' (substituído)' : ''}`);
-  json(ctx.res, 200, { ok: true, path: target.rel });
+    db.prepare('DELETE FROM uploads WHERE tmp = ?').run(tmp);
+    if (resumable) finished.set(tmp, Date.now());
+    audit(ctx, 'upload', target.rel, `${offset + bytes} bytes${existing ? ' (substituído)' : ''}`);
+    json(ctx.res, 200, { ok: true, path: target.rel, complete: true });
+  } finally { release(); }
 });
+
+/** Envios que ninguém retomou. */
+async function expirePartials() {
+  for (const [k, at] of finished) if (Date.now() - at > 600_000) finished.delete(k);
+  for (const r of db.prepare('SELECT tmp FROM uploads WHERE updated_at < ?').all(Date.now() - PARTIAL_DAYS * 86400_000)) {
+    if (!uploading.has(r.tmp) && r.tmp.endsWith(F.TMP_SUFFIX) && F.within(ROOT, r.tmp)) await dropPartial(r.tmp);
+  }
+}
 
 route('POST', '/api/mkdir', async (ctx) => {
   const u = auth(ctx);
@@ -593,10 +736,13 @@ async function moveOrCopy(ctx, mode) {
         await fsp.rm(src.full, { recursive: true, force: true });
       }
     } else {
+      const st = await fsp.stat(src.full);
+      await checkSpace(u, d.full, st.isDirectory() ? await dirSize(src.full) : st.size);
       await fsp.cp(src.full, target.full, { recursive: true, errorOnExist: true, force: false });
     }
     done.push(src.rel);
   }
+  usageByRoot.clear();
   audit(ctx, mode, done.join(', '), `→ ${d.rel}`);
   json(ctx.res, 200, { ok: true });
 }
@@ -613,7 +759,7 @@ route('POST', '/api/delete', async (ctx) => {
     const r = await F.resolveIn(root, p);
     if (r.rel === '/') throw new HttpError(400, 'Não podes eliminar a raiz');
     if (S().trashDays > 0) await trash.put(r.full, u);
-    else await fsp.rm(r.full, { recursive: true, force: true });
+    else { await fsp.rm(r.full, { recursive: true, force: true }); usageByRoot.clear(); }
     audit(ctx, 'delete', r.rel, S().trashDays > 0 ? 'para a reciclagem' : '');
   }
   json(ctx.res, 200, { ok: true });
@@ -661,6 +807,7 @@ route('POST', '/api/trash/purge', async (ctx) => {
   const u = auth(ctx);
   const rows = await trashSelection(ctx, u);
   for (const r of rows) { await trash.purge(r); audit(ctx, 'trash_purge', r.path); }
+  usageByRoot.clear();
   json(ctx.res, 200, { ok: true, count: rows.length });
 });
 
@@ -790,6 +937,7 @@ route('GET', '/api/public/shares/:token/download', async (ctx) => {
   const { s, full, st } = await loadShare(ctx);
   const r = await inShare(full, st, ctx.url.searchParams.get('path'));
   const inline = ctx.url.searchParams.get('inline') === '1';
+  if (!inline) trackDownload(ctx, path.basename(r.full), `link de ${s.username}`);
   const complete = await F.sendFile(ctx.req, ctx.res, r.full, { inline });
   if (complete && !inline) {
     db.prepare('UPDATE shares SET downloads = downloads + 1 WHERE id = ?').run(s.id);
@@ -807,23 +955,54 @@ route('GET', '/api/public/shares/:token/zip', async (ctx) => {
     db.prepare('UPDATE shares SET downloads = downloads + 1 WHERE id = ?').run(s.id);
     audit({ ...ctx, username: 'público' }, 'share_download', path.posix.join(s.path, r.rel), `zip, link de ${s.username}`);
   }
+  trackDownload(ctx, name + '.zip', `link de ${s.username}`);
   await F.streamZip(ctx.req, ctx.res, entries, name + '.zip');
 });
 
 /* ================================================================== ADMIN */
-async function dirSize(dir, budget = { n: 200000 }) {
+async function dirSize(dir, budget = { n: 200000 }, skipHidden = false) {
   let total = 0;
   let entries;
   try { entries = await fsp.readdir(dir, { withFileTypes: true }); } catch { return 0; }
   for (const d of entries) {
     if (--budget.n < 0) break;
+    if (skipHidden && d.name.toLowerCase().startsWith(F.HIDDEN_PREFIX)) continue;
     const p = path.join(dir, d.name);
-    if (d.isDirectory()) total += await dirSize(p, budget);
+    if (d.isDirectory()) total += await dirSize(p, budget, skipHidden);
     else if (d.isFile()) { try { total += (await fsp.stat(p)).size; } catch { /* */ } }
   }
   return total;
 }
 let usageCache = { at: 0, value: 0 };
+
+/** Discos onde estão os ficheiros: o da raiz e os que estiverem montados em pastas dentro dela. */
+async function disks() {
+  const out = [], seen = new Set(), limit = S().diskAlertPct;
+  const add = async (full, name) => {
+    try {
+      const { dev } = await fsp.stat(full);
+      if (seen.has(dev)) return;
+      seen.add(dev);
+      const sf = await fsp.statfs(full), total = sf.blocks * sf.bsize, free = sf.bavail * sf.bsize;
+      if (!total) return;
+      const pct = Math.round((1 - free / total) * 100);
+      out.push({ name, total, free, pct, alert: pct >= limit });
+    } catch { /* sem acesso */ }
+  };
+  await add(ROOT, 'Principal');
+  for (const d of await fsp.readdir(ROOT, { withFileTypes: true }).catch(() => [])) if (d.isDirectory() && !F.isHidden(d.name)) await add(path.join(ROOT, d.name), d.name);
+  return out;
+}
+
+route('GET', '/api/admin/disks', async (ctx) => {
+  auth(ctx, { admin: true });
+  json(ctx.res, 200, { disks: await disks() });
+});
+
+route('GET', '/api/admin/transfers', async (ctx) => {
+  auth(ctx, { admin: true });
+  json(ctx.res, 200, { transfers: transfers.list() });
+});
 
 route('GET', '/api/admin/stats', async (ctx) => {
   auth(ctx, { admin: true });
@@ -831,8 +1010,6 @@ route('GET', '/api/admin/stats', async (ctx) => {
   const day = now - 86400_000;
   const one = (sql, ...a) => db.prepare(sql).get(...a).n;
   if (now - usageCache.at > 60_000) usageCache = { at: now, value: await dirSize(ROOT) };
-  let disk = null;
-  try { const sf = await fsp.statfs(ROOT); disk = { total: sf.blocks * sf.bsize, free: sf.bavail * sf.bsize }; } catch { /* */ }
   const hourly = Array(24).fill(0).map(() => ({ ok: 0, fail: 0 }));
   for (const r of db.prepare("SELECT ts, action FROM audit WHERE ts > ? AND action IN ('login','login_fail')").all(day)) {
     const idx = Math.min(23, Math.floor((r.ts - day) / 3600_000));
@@ -850,7 +1027,7 @@ route('GET', '/api/admin/stats', async (ctx) => {
     failed24h: one("SELECT COUNT(*) AS n FROM audit WHERE action IN ('login_fail','login_locked','login_blocked') AND ts > ?", day),
     uploads24h: one("SELECT COUNT(*) AS n FROM audit WHERE action = 'upload' AND ts > ?", day),
     bans: one('SELECT COUNT(*) AS n FROM ip_bans WHERE until IS NULL OR until > ?', now),
-    storageUsed: usageCache.value, disk, hourly,
+    storageUsed: usageCache.value, disks: await disks(), hourly,
     recent: db.prepare('SELECT * FROM audit ORDER BY id DESC LIMIT 12').all(),
     attention: db.prepare('SELECT * FROM users WHERE (blocked = 1 AND (blocked_until IS NULL OR blocked_until > ?)) OR locked_until > ? OR failed_attempts > 0 ORDER BY username').all(now, now).map(pubUser),
     topFailIps: db.prepare("SELECT ip, COUNT(*) AS n FROM audit WHERE action = 'login_fail' AND ts > ? GROUP BY ip ORDER BY n DESC LIMIT 5").all(day),
@@ -901,6 +1078,13 @@ function cleanScope(scope, username) {
   return s;
 }
 
+/** Limite de espaço em MB; 0 = sem limite. */
+function cleanQuota(v) {
+  if (v === undefined || v === null || v === '') return 0;
+  if (!Number.isInteger(v) || v < 0 || v > 1e9) throw new HttpError(400, 'Limite de espaço inválido');
+  return v;
+}
+
 route('POST', '/api/admin/users', async (ctx) => {
   auth(ctx, { admin: true });
   const b = await readJson(ctx.req);
@@ -916,9 +1100,10 @@ route('POST', '/api/admin/users', async (ctx) => {
     if (err) throw new HttpError(400, err);
   }
   const scope = cleanScope(b.scope, username);
-  const info = db.prepare(`INSERT INTO users (username, display_name, password_hash, role, scope, perms, must_change_pw, require_2fa, lock_2fa, lock_pw, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(username, str(b.displayName, 80).trim() || null, await sec.hashPassword(password), role, scope,
-    cleanPerms(b.perms), b.mustChangePassword === false && !generated ? 0 : 1, b.require2fa ? 1 : 0, b.totpManaged ? 1 : 0, b.passwordManaged ? 1 : 0, Date.now());
+  const quota = cleanQuota(b.quotaMB);
+  const info = db.prepare(`INSERT INTO users (username, display_name, password_hash, role, scope, perms, must_change_pw, require_2fa, lock_2fa, lock_pw, quota_mb, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(username, str(b.displayName, 80).trim() || null, await sec.hashPassword(password), role, scope,
+    cleanPerms(b.perms), b.mustChangePassword === false && !generated ? 0 : 1, b.require2fa ? 1 : 0, b.totpManaged ? 1 : 0, b.passwordManaged ? 1 : 0, quota, Date.now());
   audit(ctx, 'user_create', username, { role, scope, require2fa: !!b.require2fa, totpManaged: !!b.totpManaged, passwordManaged: !!b.passwordManaged });
   json(ctx.res, 200, { user: pubUser(getUser(info.lastInsertRowid)), generatedPassword: generated });
 });
@@ -945,6 +1130,10 @@ route('PATCH', '/api/admin/users/:id', async (ctx) => {
   }
   if (b.displayName !== undefined) { db.prepare('UPDATE users SET display_name = ? WHERE id = ?').run(str(b.displayName, 80).trim() || null, t.id); changes.push('nome'); }
   if (b.scope !== undefined) { const sc = cleanScope(b.scope, t.username); db.prepare('UPDATE users SET scope = ? WHERE id = ?').run(sc, t.id); changes.push(`âmbito=${sc}`); }
+  if (b.quotaMB !== undefined && cleanQuota(b.quotaMB) !== t.quota_mb) {
+    const q = cleanQuota(b.quotaMB);
+    db.prepare('UPDATE users SET quota_mb = ? WHERE id = ?').run(q, t.id); changes.push(q ? `limite de ${+(q / 1024).toFixed(1)} GB` : 'sem limite de espaço');
+  }
   if (b.perms !== undefined) { db.prepare('UPDATE users SET perms = ? WHERE id = ?').run(cleanPerms(b.perms), t.id); changes.push('permissões'); }
   if (b.mustChangePassword !== undefined) { db.prepare('UPDATE users SET must_change_pw = ? WHERE id = ?').run(b.mustChangePassword ? 1 : 0, t.id); changes.push('forçar troca'); }
   if (b.require2fa !== undefined && !!b.require2fa !== !!t.require_2fa) {
@@ -966,7 +1155,7 @@ route('PATCH', '/api/admin/users/:id', async (ctx) => {
     else { const err = sec.checkPasswordPolicy(pw, t.username, S().minPasswordLength); if (err) throw new HttpError(400, err); }
     db.prepare('UPDATE users SET password_hash = ?, must_change_pw = 1 WHERE id = ?').run(await sec.hashPassword(pw), t.id);
     clearFailures(t.id);
-    if (t.id !== me.id) db.prepare('DELETE FROM sessions WHERE user_id = ?').run(t.id);
+    if (t.id !== me.id) endSessions('user_id = ?', t.id);
     changes.push('palavra-passe redefinida');
   }
   audit(ctx, 'user_update', t.username, changes.join(', '));
@@ -978,6 +1167,7 @@ route('DELETE', '/api/admin/users/:id', async (ctx) => {
   const t = targetUser(ctx);
   if (t.id === me.id) throw new HttpError(400, 'Não te podes eliminar a ti mesmo');
   if (t.role === 'admin' && adminCount() <= 1) throw new HttpError(400, 'Tem de existir pelo menos um administrador');
+  endSessions('user_id = ?', t.id);
   db.prepare('DELETE FROM users WHERE id = ?').run(t.id);
   audit(ctx, 'user_delete', t.username);
   json(ctx.res, 200, { ok: true });
@@ -991,7 +1181,7 @@ route('POST', '/api/admin/users/:id/block', async (ctx) => {
   const hours = intOr(b.hours, 0);
   const until = hours > 0 ? Date.now() + hours * 3600_000 : null;
   db.prepare('UPDATE users SET blocked = 1, blocked_reason = ?, blocked_until = ? WHERE id = ?').run(str(b.reason, 200).trim() || null, until, t.id);
-  db.prepare('DELETE FROM sessions WHERE user_id = ?').run(t.id);
+  endSessions('user_id = ?', t.id);
   audit(ctx, 'user_block', t.username, `${b.reason || 'sem motivo'}${hours ? ` (${hours}h)` : ' (indefinido)'}`);
   json(ctx.res, 200, { user: pubUser(getUser(t.id)) });
 });
@@ -1017,10 +1207,10 @@ route('POST', '/api/admin/users/:id/logout', async (ctx) => {
   const me = auth(ctx, { admin: true });
   const t = targetUser(ctx);
   const n = t.id === me.id
-    ? db.prepare('DELETE FROM sessions WHERE user_id = ? AND id != ?').run(t.id, ctx.session.id).changes
-    : db.prepare('DELETE FROM sessions WHERE user_id = ?').run(t.id).changes;
+    ? endSessions('user_id = ? AND id != ?', t.id, ctx.session.id)
+    : endSessions('user_id = ?', t.id);
   audit(ctx, 'user_logout', t.username, `${n} sessões terminadas`);
-  json(ctx.res, 200, { ok: true, count: Number(n) });
+  json(ctx.res, 200, { ok: true, count: n });
 });
 
 // Reabrir a janela mostra a mesma chave por confirmar; se mudasse, a entrada já lida na app deixava de servir.
@@ -1097,14 +1287,25 @@ route('GET', '/api/admin/sessions', async (ctx) => {
   json(ctx.res, 200, { sessions: rows.map((s) => sessionRow(s, ctx.session.id)) });
 });
 
-route('DELETE', '/api/admin/sessions/:id', async (ctx) => {
+/** Termina uma sessão. Com `minutes`, o IP dela também fica sem acesso durante esse tempo, seja qual for a conta. */
+route('POST', '/api/admin/sessions/:id/end', async (ctx) => {
   auth(ctx, { admin: true });
+  const minutes = intOr((await readJson(ctx.req)).minutes, 0);
+  if (minutes < 0 || minutes > 43200) throw new HttpError(400, 'Duração inválida (máximo 30 dias)');
   const s = db.prepare('SELECT s.*, u.username FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id = ?').get(intOr(ctx.params.id, 0));
-  if (s) {
-    db.prepare('DELETE FROM sessions WHERE id = ?').run(s.id);
-    audit(ctx, 'session_revoke', s.username, `sessão #${s.id} (${s.ip})`);
+  if (!s) throw new HttpError(404, 'Essa sessão já tinha terminado');
+  if (s.id === ctx.session.id) throw new HttpError(400, 'Esta é a tua sessão. Para saíres, usa o botão Sair');
+  const ip = ipKey(s.ip);
+  if (minutes && ip === ipKey(ctx.ip)) throw new HttpError(400, 'Essa sessão está no mesmo IP que tu: se o bloqueasses, também ficavas sem acesso');
+  endSessions('id = ?', s.id);
+  audit(ctx, 'session_revoke', s.username, `sessão #${s.id} (${s.ip})`);
+  let ended = 1;
+  if (minutes) {
+    banIp(ip, `Sessão de ${s.username} terminada`, Date.now() + minutes * 60_000);
+    for (const r of db.prepare('SELECT id, ip FROM sessions').all()) if (ipKey(r.ip) === ip) ended += endSessions('id = ?', r.id);
+    audit(ctx, 'ip_ban', ip, `${minutes} min, sessão de ${s.username}`);
   }
-  json(ctx.res, 200, { ok: true });
+  json(ctx.res, 200, { ok: true, ended });
 });
 
 route('GET', '/api/admin/audit', async (ctx) => {
@@ -1157,6 +1358,7 @@ const SETTING_RULES = {
   require2faForAdmins: (v) => typeof v === 'boolean' ? v : null,
   allowPublicShares: (v) => typeof v === 'boolean' ? v : null,
   checkUpdates: (v) => typeof v === 'boolean' ? v : null,
+  diskAlertPct: (v) => Number.isInteger(v) && v >= 50 && v <= 99 ? v : null,
   trashDays: (v) => Number.isInteger(v) && v >= 0 && v <= 365 ? v : null,
 };
 
@@ -1224,6 +1426,16 @@ route('GET', '/api/admin/bans', async (ctx) => {
   json(ctx.res, 200, { bans: db.prepare('SELECT * FROM ip_bans WHERE until IS NULL OR until > ? ORDER BY created_at DESC').all(Date.now()) });
 });
 
+function banIp(ip, reason, until) {
+  // Um bloqueio mais longo (ou permanente) que já exista não é encurtado.
+  const old = db.prepare('SELECT until FROM ip_bans WHERE ip = ? AND (until IS NULL OR until > ?)').get(ip, Date.now());
+  if (!old || (old.until && (!until || until > old.until))) {
+    db.prepare('INSERT OR REPLACE INTO ip_bans (ip, reason, until, created_at) VALUES (?, ?, ?, ?)').run(ip, reason, until, Date.now());
+    banCache = null;
+  }
+  cutRequests((c) => c.ip === ip || ipKey(c.ip) === ip);
+}
+
 route('POST', '/api/admin/bans', async (ctx) => {
   auth(ctx, { admin: true });
   const b = await readJson(ctx.req);
@@ -1231,9 +1443,8 @@ route('POST', '/api/admin/bans', async (ctx) => {
   if (!/^[0-9a-fA-F:.]{3,64}$/.test(ip)) throw new HttpError(400, 'IP inválido');
   if (ip === ctx.ip) throw new HttpError(400, 'Esse é o teu IP atual — não te podes banir a ti próprio');
   const hours = intOr(b.hours, 0);
-  db.prepare('INSERT INTO ip_bans (ip, reason, until, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(ip) DO UPDATE SET reason = excluded.reason, until = excluded.until')
-    .run(ip, str(b.reason, 200) || null, hours > 0 ? Date.now() + hours * 3600_000 : null, Date.now());
-  banCache = null;
+  db.prepare('DELETE FROM ip_bans WHERE ip = ?').run(ip);   // à mão, vale sempre a duração nova
+  banIp(ip, str(b.reason, 200) || null, hours > 0 ? Date.now() + hours * 3600_000 : null);
   audit(ctx, 'ip_ban', ip, b.reason || '');
   json(ctx.res, 200, { ok: true });
 });
@@ -1249,13 +1460,17 @@ route('DELETE', '/api/admin/bans/:ip', async (ctx) => {
 
 /* ================================================================== HTTP */
 let banCache = null;
-function isIpBanned(ip) {
+/** Devolve null se o IP pode entrar, ou { until } se está bloqueado (until null = sem fim). */
+function ipBan(ip) {
   if (!banCache) {
     banCache = new Map(db.prepare('SELECT ip, until FROM ip_bans').all().map((r) => [r.ip, r.until]));
   }
-  if (!banCache.has(ip)) return false;
-  const until = banCache.get(ip);
-  return !until || until > Date.now();
+  for (const k of [ip, ipKey(ip)]) {
+    if (!banCache.has(k)) continue;
+    const until = banCache.get(k);
+    if (!until || until > Date.now()) return { until };
+  }
+  return null;
 }
 
 function securityHeaders(req, res) {
@@ -1301,7 +1516,14 @@ async function handle(req, res) {
   securityHeaders(req, res);
   try {
     ctx.url = new URL(req.url, 'http://localhost');
-    if (isIpBanned(ctx.ip)) throw new HttpError(403, 'O teu IP foi bloqueado pelo administrador');
+    const ban = ipBan(ctx.ip);
+    if (ban) {
+      const left = ban.until && Math.ceil((ban.until - Date.now()) / 60_000);
+      const msg = 'O teu IP foi bloqueado pelo administrador.' + (left ? ` Tenta de novo daqui a ${left > 90 ? `${Math.ceil(left / 60)} horas` : `${left} min`}.` : '');
+      if (ctx.url.pathname.startsWith('/api/')) throw new HttpError(403, msg, 'IP_BANNED');
+      res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+      return res.end(msg);
+    }
     if (!limiter.hit('req:' + ctx.ip, 1200, 60_000)) throw new HttpError(429, 'Demasiados pedidos. Abranda um pouco.');
     const p = ctx.url.pathname;
     if (!p.startsWith('/api/')) {
@@ -1319,6 +1541,7 @@ async function handle(req, res) {
     }
     loadSession(ctx);
     if (ctx.session) keepSessionAlive(ctx);
+    trackRequest(ctx);
     if (!p.startsWith('/api/admin/update')) updater.track(req, res);
     const method = req.method === 'HEAD' ? 'GET' : req.method;
     for (const r of routes) {
@@ -1374,6 +1597,7 @@ function housekeeping() {
   db.prepare('DELETE FROM shares WHERE expires_at IS NOT NULL AND expires_at < ?').run(now - 30 * 86400_000);
   db.prepare('DELETE FROM login_fails WHERE ts < ? AND (locked_until IS NULL OR locked_until < ?)').run(now - 86400_000, now);
   banCache = null;
+  expirePartials().catch((e) => console.error('[envios]', e.message));
   trash.expire(S().trashDays);
   backup.daily();
 }

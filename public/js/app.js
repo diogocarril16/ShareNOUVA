@@ -4,9 +4,9 @@ import { showRecoveryCodes } from './recovery.js';
 import { qrSvg } from './qr.js';
 import {
   h, clear, icon, TYPE_ICON, logo, api, session, toast, modal, confirmDialog, promptDialog,
-  fmtSize, fmtDate, fmtRel, parseUA, avatar, copyText, starfield,
+  fmtSize, fmtDate, fmtRel, parseUA, avatar, copyText, starfield, section, fmtLeft,
 } from './core.js';
-import { renderAdmin } from './admin.js';
+import { renderAdmin, endSessionDialog } from './admin.js';
 
 starfield(document.getElementById('stars'));
 const app = document.getElementById('app');
@@ -19,7 +19,7 @@ const state = {
 };
 const els = {};
 
-session.onAuthLost = () => { if (state.me) toast('A tua sessão terminou', 'warn'); state.me = null; renderLogin(); };
+session.onAuthLost = (why) => { if (state.me && !why) toast('A tua sessão terminou', 'warn'); state.me = null; renderLogin(why); };
 session.onPending = () => boot();
 
 const enc = encodeURIComponent;
@@ -38,7 +38,7 @@ async function boot() {
     renderShell();
     router();
   } catch (e) {
-    if (e.status === 401 || e.status === 403) renderLogin();
+    if (e.code !== 'IP_BANNED' && (e.status === 401 || e.status === 403)) renderLogin();
     else renderLogin(e.message);
   }
 }
@@ -204,6 +204,8 @@ function renderShell() {
   const sidebar = h('aside', { class: 'sidebar' },
     logo({ size: 34 }), nav,
     h('div', { class: 'side-foot' },
+      els.usage = h('div'),
+      els.diskWarn = h('div'),
       u.role === 'admin' ? updateBadge() : null,
       h('div', { class: 'me-card' },
         avatar(u.displayName || u.username, 36),
@@ -216,9 +218,28 @@ function renderShell() {
   shell.addEventListener('click', (e) => { if (shell.classList.contains('menu-open') && !sidebar.contains(e.target) && !e.target.closest('.mobile-menu')) shell.classList.remove('menu-open'); });
   els.shell = shell; els.nav = nav;
   app.append(shell);
-  if (u.role === 'admin') initUpdate();
+  if (u.role === 'admin') { initUpdate(); checkDisks(); }
+  refreshUsage();
   setupDropzone();
 }
+
+/** Barra com o espaço usado, só para contas com limite. */
+async function refreshUsage() {
+  if (!state.me?.quotaMB || !els.usage) return;
+  try {
+    const { quota, used } = await api('GET', '/api/me/usage', undefined, { quiet: true });
+    const pct = Math.min(100, Math.round(used / quota * 100));
+    clear(els.usage).append(h('div', { class: 'storage' }, h('small', null, h('span', null, 'Espaço'), h('span', null, `${fmtSize(used)} de ${fmtSize(quota)}`)),
+      h('div', { class: `bar ${pct >= 90 ? 'is-full' : ''}` }, h('i', { style: { width: pct + '%' } }))));
+  } catch { /* fica como estava */ }
+}
+async function checkDisks() {
+  try {
+    const full = (await api('GET', '/api/admin/disks', undefined, { quiet: true })).disks.filter((d) => d.alert);
+    clear(els.diskWarn).append(...full.map((d) => h('a', { class: 'upd-side is-warn', href: '#/admin/dash' }, icon('alert', 15), `Disco ${d.name}: ${d.pct}% cheio`)));
+  } catch { /* */ }
+}
+setInterval(() => { if (state.me?.role === 'admin' && !document.hidden && els.diskWarn?.isConnected) checkDisks(); }, 30 * 60_000);
 
 function setNav(id) {
   for (const a of els.nav.querySelectorAll('a')) a.classList.toggle('on', a.dataset.id === id);
@@ -244,7 +265,7 @@ function router() {
   if (section === 'admin' && state.me.role === 'admin') {
     const id = 'admin/' + (rest[0] || 'dash');
     setNav(id);
-    return renderAdmin(rest[0] || 'dash', { setTop, els, state });
+    return renderAdmin(rest[0] || 'dash', { setTop, els, state, sub: rest[1] });
   }
   location.hash = '#/files/';
 }
@@ -261,7 +282,7 @@ async function viewFiles(path) {
   const crumbs = h('div', { class: 'crumbs' });
   const parts = path.split('/').filter(Boolean);
   const mkCrumb = (label, p, ic) => {
-    const b = h('button', { onclick: () => { location.hash = filesHash(p); } }, ic ? icon(ic, 20) : null, label);
+    const b = h('button', { onclick: () => { location.hash = filesHash(p); } }, ic ? icon(ic, 20) : null, label ? h('span', null, label) : null);
     dropTarget(b, p);
     return b;
   };
@@ -423,7 +444,7 @@ function listTable(list) {
     bindItem(tr, it);
     tbody.append(tr);
   }
-  return h('div', { class: 'panel' }, h('div', { class: 'table-wrap' }, h('table', { class: 'table' },
+  return h('div', { class: 'panel' }, h('div', { class: 'table-wrap' }, h('table', { class: 'table names' },
     h('thead', null, h('tr', null, th('Nome', 'name'), h('th', { class: 'hide-sm' }, state.search ? 'Local' : 'Tipo'), th('Tamanho', 'size'), th('Modificado', 'mtime', 'hide-sm'), h('th'))),
     tbody)));
 }
@@ -732,28 +753,87 @@ function pump() {
   }
   renderTrayTitle();
 }
-function startUpload(it, overwrite = false) {
-  it.status = 'up'; it.loaded = 0; up.active++;
-  const xhr = new XMLHttpRequest();
-  it.xhr = xhr;
-  xhr.open('PUT', `/api/upload?dir=${enc(it.dir)}&name=${enc(it.name)}&overwrite=${overwrite ? 1 : 0}`);
-  xhr.setRequestHeader('X-CSRF-Token', session.csrf);
-  xhr.setRequestHeader('Content-Type', 'application/octet-stream');
-  xhr.upload.onprogress = (e) => { it.loaded = e.loaded; paintUpload(it); };
-  const finish = () => { up.active--; paintUpload(it); pump(); scheduleRefresh(it.dir); };
-  xhr.onload = () => {
-    let data = {};
-    try { data = JSON.parse(xhr.responseText); } catch { /* */ }
-    if (xhr.status === 200) { it.status = 'done'; it.loaded = it.file.size; }
-    else if (xhr.status === 409 && data.code === 'EXISTS' && !it.name.includes('/') && can('delete')) { it.status = 'exists'; it.msg = 'Já existe'; }
-    else if (xhr.status === 401) { it.status = 'err'; it.msg = 'Sessão expirada'; }
-    else { it.status = 'err'; it.msg = data.error || `Erro ${xhr.status}`; }
-    finish();
-  };
-  xhr.onerror = () => { it.status = 'err'; it.msg = 'Falha de rede'; finish(); };
-  xhr.onabort = () => { it.status = 'err'; it.msg = 'Cancelado'; finish(); };
-  xhr.send(it.file);
+const CHUNK = 64 * 1024 * 1024;        // cada pedido leva um bocado: se falhar, só esse se repete
+const RETRY = [1, 2, 4, 8, 15, 30];     // segundos entre tentativas
+const GIVE_UP_MS = 30 * 60_000;
+
+const uploadUrl = (it, extra = '') => `/api/upload?dir=${enc(it.dir)}&name=${enc(it.name)}&size=${it.file.size}&mtime=${it.file.lastModified || 0}${extra}`;
+
+function putChunk(it, offset) {
+  return new Promise((resolve) => {
+    const xhr = it.xhr = new XMLHttpRequest();
+    xhr.open('PUT', uploadUrl(it, `&offset=${offset}&overwrite=${it.overwrite ? 1 : 0}`));
+    xhr.setRequestHeader('X-CSRF-Token', session.csrf);
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.upload.onprogress = (e) => { it.loaded = offset + e.loaded; if (it.waiting && e.loaded) it.waiting = false; paintUpload(it); };
+    xhr.onloadend = () => {
+      let data = {};
+      try { data = JSON.parse(xhr.responseText); } catch { /* */ }
+      resolve({ status: xhr.status, ...data });
+    };
+    xhr.send(it.file.slice(offset, offset + CHUNK));
+  });
+}
+
+async function startUpload(it, overwrite = it.overwrite) {
+  Object.assign(it, { status: 'up', msg: '', overwrite: !!overwrite, cancelled: false, waiting: false, speed: 0, seen: null });
+  up.active++;
   paintUpload(it);
+  const fail = (msg, status = 'err', again = true) => { it.status = status; it.msg = msg; it.again = again; };
+  let offset = 0, ask = it.file.size > 8 * 1024 * 1024, tries = 0, brokenAt = 0;
+  while (it.status === 'up' && !it.cancelled) {
+    let r;
+    if (ask) {   // quanto já lá está? (primeira vez, ou depois de uma falha)
+      r = await api('GET', uploadUrl(it), undefined, { quiet: true }).then((d) => ({ status: 200, ...d }), (e) => ({ status: e.status, code: e.code, error: e.message }));
+      if (r.status === 200) {
+        ask = false;
+        if (r.offset && !offset) it.resumed = true;
+        offset = it.loaded = r.offset;
+        if (r.done) { it.status = 'done'; break; }
+        continue;
+      }
+    } else {
+      r = await putChunk(it, offset);
+      if (r.status === 200) {
+        if (r.complete) { it.status = 'done'; break; }
+        offset = it.loaded = r.offset; tries = 0; brokenAt = 0; it.waiting = false;
+        continue;
+      }
+      if (r.code === 'OFFSET') { offset = it.loaded = r.offset; if (++tries > 20) fail('O envio não avançou'); continue; }
+    }
+    if (it.cancelled) break;
+    if (r.status === 409 && r.code === 'EXISTS' && !it.name.includes('/') && can('delete')) fail('Já existe', 'exists');
+    else if (r.status === 401) fail('Sessão expirada');
+    else if ([0, 408, 429, 502, 503, 504].includes(r.status)) {   // rede em baixo ou servidor a reiniciar: tenta de novo e continua daí
+      brokenAt ||= Date.now();
+      if (Date.now() - brokenAt > GIVE_UP_MS) { fail('Falha de rede'); break; }
+      it.waiting = true; ask = true; paintUpload(it);
+      await new Promise((ok) => {
+        const go = () => { clearTimeout(it.timer); removeEventListener('online', go); it.wake = null; ok(); };
+        it.timer = setTimeout(go, RETRY[Math.min(tries++, RETRY.length - 1)] * 1000);
+        it.wake = go;
+        addEventListener('online', go);
+      });
+    } else fail(r.error || `Erro ${r.status}`, 'err', r.status !== 413);
+  }
+  if (it.cancelled) { fail('Cancelado', 'err', false); api('DELETE', uploadUrl(it), undefined, { quiet: true }).catch(() => {}); }
+  if (it.status === 'done') it.loaded = it.file.size;
+  up.active--;
+  paintUpload(it); pump(); scheduleRefresh(it.dir); refreshUsage();
+}
+function cancelUpload(it) { it.cancelled = true; it.xhr?.abort(); it.wake?.(); }
+addEventListener('beforeunload', (e) => { if (up.list.some((x) => x.status === 'up' || x.status === 'queued')) e.preventDefault(); });
+
+/** Velocidade suavizada, medida uma vez por segundo. */
+function speedOf(it) {
+  const now = performance.now();
+  if (!it.seen) it.seen = { at: now, loaded: it.loaded };
+  else if (now - it.seen.at >= 1000) {
+    const v = Math.max(0, it.loaded - it.seen.loaded) / ((now - it.seen.at) / 1000);
+    it.speed = it.speed ? it.speed * 0.6 + v * 0.4 : v;
+    it.seen = { at: now, loaded: it.loaded };
+  }
+  return it.speed;
 }
 function scheduleRefresh(dir) {
   clearTimeout(up.refreshT);
@@ -770,7 +850,7 @@ function renderTray() {
       h('div', { class: 'tray-head' }, icon('upload', 18), up.title, minBtn,
         h('button', { class: 'btn-icon', title: 'Fechar', onclick: () => {
           if (up.list.some((x) => x.status === 'up' || x.status === 'queued') && !confirm('Cancelar os envios em curso?')) return;
-          up.list.forEach((x) => x.xhr?.abort()); up.list = []; up.tray.remove(); up.tray = null;
+          up.list.forEach((x) => { if (x.status === 'up') cancelUpload(x); else if (x.status === 'queued') x.status = 'err'; }); up.list = []; up.tray.remove(); up.tray = null;
         } }, icon('x', 18))),
       up.listEl);
     document.body.append(up.tray);
@@ -792,11 +872,17 @@ function paintUpload(it) {
   const pct = it.file.size ? Math.round((it.loaded / it.file.size) * 100) : 100;
   it.el.className = `up ${it.status === 'done' ? 'done' : ''} ${it.status === 'err' || it.status === 'exists' ? 'err' : ''}`;
   it.bar.style.width = (it.status === 'done' ? 100 : it.status === 'queued' ? 0 : pct) + '%';
-  it.st.textContent = it.status === 'queued' ? 'Em fila' : it.status === 'up' ? `${pct}% · ${fmtSize(it.file.size)}` : it.status === 'done' ? `✓ ${fmtSize(it.file.size)}` : it.msg;
+  it.st.textContent = it.status === 'queued' ? 'Em fila' : it.status === 'up' ? uploadLine(it, pct) : it.status === 'done' ? `✓ ${fmtSize(it.file.size)}` : it.msg;
   clear(it.act);
   if (it.status === 'exists') it.act.append(h('button', { class: 'btn btn-sm', onclick: () => { it.msg = ''; startUpload(it, true); } }, 'Substituir'));
-  if (it.status === 'up') it.act.append(h('button', { class: 'btn-icon', style: { width: '24px', height: '24px' }, title: 'Cancelar', onclick: () => it.xhr.abort() }, icon('x', 14)));
+  if (it.status === 'err' && it.again) it.act.append(h('button', { class: 'btn btn-sm', onclick: () => { it.status = 'queued'; pump(); } }, 'Retomar'));
+  if (it.status === 'up') it.act.append(h('button', { class: 'btn-icon', style: { width: '24px', height: '24px' }, title: 'Cancelar', onclick: () => cancelUpload(it) }, icon('x', 14)));
   renderTrayTitle();
+}
+function uploadLine(it, pct) {
+  if (it.waiting) return `${pct}% · sem ligação, a tentar…`;
+  const v = speedOf(it);
+  return `${pct}%${v > 0 ? ` · ${fmtSize(v)}/s · ${fmtLeft((it.file.size - it.loaded) / v)}` : it.resumed ? ' · retomado' : ` · ${fmtSize(it.file.size)}`}`;
 }
 function renderTrayTitle() {
   if (!up.title) return;
@@ -919,7 +1005,7 @@ export function sharesTable(shares, { onChange, showOwner = false }) {
         s.expired ? h('span', { class: 'badge b-bad' }, 'Expirado') : h('span', { class: 'badge b-ok' }, 'Ativo'),
         s.hasPassword ? h('span', { class: 'badge b-nova' }, icon('lock'), 'Senha') : null)),
       h('td', { class: 'dim hide-sm' }, s.expiresAt ? fmtRel(s.expiresAt) : 'Nunca'),
-      h('td', { class: 'dim' }, `${s.downloads}${s.maxDownloads ? ' / ' + s.maxDownloads : ''}`),
+      h('td', { class: 'dim', 'data-l': 'Transferências:' }, `${s.downloads}${s.maxDownloads ? ' / ' + s.maxDownloads : ''}`),
       h('td', { class: 'dim hide-sm' }, fmtDate(s.createdAt)),
       h('td', { class: 'actions' },
         h('button', { class: 'btn-icon', title: 'Copiar link', onclick: () => copyText(s.url) }, icon('copy', 17)),
@@ -929,7 +1015,7 @@ export function sharesTable(shares, { onChange, showOwner = false }) {
           try { await api('DELETE', `/api/shares/${s.id}`); toast('Link revogado', 'success'); onChange(); } catch (e) { toast(e.message, 'error'); }
         } }, icon('trash', 17)))));
   }
-  return h('div', { class: 'panel' }, h('div', { class: 'table-wrap' }, h('table', { class: 'table' },
+  return h('div', { class: 'panel' }, h('div', { class: 'table-wrap' }, h('table', { class: 'table stack' },
     h('thead', null, h('tr', null, h('th', null, 'Item'), showOwner ? h('th', null, 'Dono') : null, h('th', null, 'Estado'), h('th', { class: 'hide-sm' }, 'Expira'), h('th', null, 'Transf.'), h('th', { class: 'hide-sm' }, 'Criado'), h('th'))),
     tbody)));
 }
@@ -942,41 +1028,36 @@ async function viewAccount() {
   const me = (await api('GET', '/api/me')).user;
   state.me = me;
   const PERM_LABEL = { download: 'Transferir', upload: 'Carregar', create: 'Criar', rename: 'Mover/renomear', delete: 'Eliminar', share: 'Partilhar', edit: 'Editar texto' };
-  const profile = h('div', { class: 'panel panel-pad' },
-    h('div', { class: 'user-cell', style: { marginBottom: '18px' } }, avatar(me.displayName, 54),
-      h('div', null, h('b', { style: { fontSize: '18px', fontFamily: 'var(--display)' } }, me.displayName), h('small', null, `@${me.username} · ${me.role === 'admin' ? 'Administrador' : 'Utilizador'}`))),
-    h('dl', { class: 'kv' },
-      h('dt', null, 'Espaço'), h('dd', null, h('span', { class: 'code' }, me.scope)),
-      h('dt', null, 'Último acesso'), h('dd', null, fmtDate(me.lastLogin)),
-      h('dt', null, 'Conta criada'), h('dd', null, fmtDate(me.createdAt)),
-      h('dt', null, 'Permissões'), h('dd', null, h('div', { class: 'badges' }, Object.entries(me.perms).map(([k, v]) => h('span', { class: `badge ${v ? 'b-ok' : 'b-dim'}` }, v ? icon('check') : icon('x'), PERM_LABEL[k]))))));
+  const fact = (label, value) => h('div', null, h('dt', null, label), h('dd', null, value));
+  const profile = h('div', { class: 'panel profile' },
+    h('div', { class: 'profile-id' }, avatar(me.displayName, 56),
+      h('div', null, h('b', null, me.displayName), h('small', null, `@${me.username} · ${me.role === 'admin' ? 'Administrador' : 'Utilizador'}`))),
+    h('dl', { class: 'facts' },
+      fact('Espaço', h('span', { class: 'code' }, me.scope)), fact('Último acesso', fmtDate(me.lastLogin)), fact('Conta criada', fmtDate(me.createdAt))),
+    h('div', { class: 'badges profile-perms' }, Object.entries(me.perms).map(([k, v]) => h('span', { class: `badge ${v ? 'b-ok' : 'b-dim'}` }, v ? icon('check') : icon('x'), PERM_LABEL[k]))));
+  const note = (kind, ic, text) => h('div', { class: `note ${kind}` }, icon(ic, 18), h('span', null, text));
   const pwPanel = me.passwordManaged
-    ? h('div', { class: 'panel panel-pad' }, h('h3', null, icon('key'), 'Palavra-passe'),
-      h('div', { class: 'note' }, icon('lock', 18), h('span', null, 'A palavra-passe desta conta é gerida pelo administrador. Para a mudar, fala com ele.')))
-    : h('div', { class: 'panel panel-pad' }, h('h3', null, icon('key'), 'Palavra-passe'), h('p', { class: 'desc' }, 'Ao mudar, todas as outras sessões são terminadas.'),
-      passwordForm(() => { toast('Palavra-passe atualizada ✦', 'success'); }));
-  const tfa = h('div', { class: 'panel panel-pad' }, h('h3', null, icon('shieldCheck'), 'Verificação em dois passos'),
-    h('p', { class: 'desc' }, 'Um código do telemóvel (Google Authenticator, Aegis, 1Password, Bitwarden…) a cada entrada.'),
-    me.totpManaged
-      ? h('div', { class: 'note' }, icon(me.totpEnabled ? 'check' : 'shield', 18), h('span', null, me.totpEnabled ? 'A 2FA está ativa e é gerida pelo administrador.' : 'A 2FA desta conta é gerida pelo administrador.'))
-      : me.totpEnabled
-      ? h('div', null, h('div', { class: 'note' }, icon('check', 18), h('span', null, `A 2FA está ativa. ${me.recoveryLeft ? `Tens ${me.recoveryLeft} códigos de recuperação por usar.` : 'Não tens códigos de recuperação: cria-os já.'}`)),
-        h('button', { class: 'btn', style: { marginRight: '8px' }, onclick: renewRecovery }, icon('key', 16), 'Novos códigos de recuperação'),
-        me.needs2fa ? h('p', { class: 'desc' }, 'A 2FA é obrigatória para esta conta.') : h('button', { class: 'btn btn-danger', onclick: disable2fa }, icon('unlock', 16), 'Desativar 2FA'))
-      : h('div', null, h('div', { class: 'note warn' }, icon('alert', 18), h('span', null, 'A 2FA está desligada. Recomendamos muito ativá-la.')),
-        h('button', { class: 'btn btn-primary', onclick: () => setup2fa(viewAccount) }, icon('shieldCheck', 16), 'Ativar 2FA')));
-  const sessPanel = h('div', { class: 'panel' }, h('div', { class: 'panel-pad', style: { paddingBottom: '8px' } }, h('h3', null, icon('monitor'), 'Sessões ativas'), h('p', { class: 'desc', style: { margin: 0 } }, 'Dispositivos com sessão iniciada na tua conta.')));
-  clear(els.content).append(h('div', { class: 'settings-grid' }, profile, tfa, pwPanel, sessPanel));
+    ? section('key', 'Palavra-passe', 'Gerida pelo administrador.', h('div', { class: 'sec-pad' }, note('', 'lock', 'Para mudares a palavra-passe desta conta, fala com o administrador.')))
+    : section('key', 'Palavra-passe', 'Ao mudar, todas as outras sessões são terminadas.', h('div', { class: 'sec-pad narrow' }, passwordForm(() => { toast('Palavra-passe atualizada ✦', 'success'); })));
+  const tfa = section('shieldCheck', 'Verificação em dois passos', 'Um código do telemóvel (Google Authenticator, Aegis, 1Password, Bitwarden…) a cada entrada.', h('div', { class: 'sec-pad' },
+    me.totpManaged ? note('', me.totpEnabled ? 'check' : 'shield', me.totpEnabled ? 'A 2FA está ativa e é gerida pelo administrador.' : 'A 2FA desta conta é gerida pelo administrador.')
+      : me.totpEnabled ? [
+        note('', 'check', `A 2FA está ativa. ${me.recoveryLeft ? `Tens ${me.recoveryLeft} códigos de recuperação por usar.` : 'Não tens códigos de recuperação: cria-os já.'}${me.needs2fa ? ' É obrigatória para esta conta.' : ''}`),
+        h('div', { class: 'btn-row' }, h('button', { class: 'btn', onclick: renewRecovery }, icon('key', 16), 'Novos códigos de recuperação'),
+          me.needs2fa ? null : h('button', { class: 'btn btn-danger', onclick: disable2fa }, icon('unlock', 16), 'Desativar 2FA'))]
+      : [note('warn', 'alert', 'A 2FA está desligada. Recomendamos muito ativá-la.'),
+        h('div', { class: 'btn-row' }, h('button', { class: 'btn btn-primary', onclick: () => setup2fa(viewAccount) }, icon('shieldCheck', 16), 'Ativar 2FA'))]));
+  const list = h('ul', { class: 'devices' });
+  clear(els.content).append(h('div', { class: 'page' }, profile, tfa, pwPanel,
+    section('monitor', 'Sessões ativas', me.role === 'admin' ? 'Dispositivos com sessão iniciada na tua conta.' : 'Dispositivos com sessão iniciada na tua conta. Não reconheces algum? Muda a palavra-passe e fala com o administrador.', list)));
   try {
     const { sessions } = await api('GET', '/api/me/sessions');
-    const tbody = h('tbody');
     for (const s of sessions) {
-      tbody.append(h('tr', null,
-        h('td', null, h('b', { style: { fontWeight: 550 } }, parseUA(s.ua)), s.current ? h('span', { class: 'badge b-ok', style: { marginLeft: '8px' } }, 'Esta') : null, h('div', { class: 'dim' }, s.ip)),
-        h('td', { class: 'dim' }, fmtRel(s.lastSeen)),
-        h('td', { class: 'actions' }, s.current ? null : h('button', { class: 'btn btn-sm', onclick: async () => { await api('DELETE', `/api/me/sessions/${s.id}`); toast('Sessão terminada', 'success'); viewAccount(); } }, 'Terminar'))));
+      list.append(h('li', null, h('div', { class: 'dev-ic' }, icon('monitor', 18)),
+        h('div', { class: 'dev-txt' }, h('b', null, parseUA(s.ua)), h('small', null, `${s.ip} · ${fmtRel(s.lastSeen)}`)),
+        s.current ? h('span', { class: 'badge b-ok' }, 'Esta sessão')
+          : me.role === 'admin' ? h('button', { class: 'btn btn-sm btn-danger', onclick: () => endSessionDialog({ ...s, username: me.username }, sessions, viewAccount) }, icon('logout', 14), 'Terminar') : null));
     }
-    sessPanel.append(h('table', { class: 'table' }, tbody));
   } catch (e) { toast(e.message, 'error'); }
 }
 

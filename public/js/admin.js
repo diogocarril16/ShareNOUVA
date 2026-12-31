@@ -1,4 +1,4 @@
-import { h, clear, icon, api, toast, modal, confirmDialog, fmtSize, fmtDate, fmtRel, parseUA, avatar, copyText } from './core.js';
+import { h, clear, icon, api, toast, modal, confirmDialog, fmtSize, fmtDate, fmtRel, parseUA, avatar, copyText, section, setRow, fmtLeft } from './core.js';
 import { sharesTable } from './app.js';
 import { qrSvg } from './qr.js';
 import { updatePanel } from './update.js';
@@ -19,12 +19,12 @@ const ACTIONS = {
   share_unlock_fail: ['Senha de link errada', 'b-warn', 'lock'],
   user_create: ['Criou utilizador', 'b-ok', 'userPlus'], user_update: ['Editou utilizador', 'b-info', 'user'], user_delete: ['Eliminou utilizador', 'b-bad', 'trash'],
   user_block: ['Bloqueou utilizador', 'b-bad', 'ban'], user_unblock: ['Desbloqueou', 'b-ok', 'unlock'], user_unlock: ['Destrancou', 'b-ok', 'unlock'],
-  user_logout: ['Terminou sessões', 'b-warn', 'logout'], session_revoke: ['Revogou sessão', 'b-warn', 'monitor'],
+  user_logout: ['Terminou sessões', 'b-warn', 'logout'], session_revoke: ['Terminou sessão', 'b-warn', 'monitor'],
   trash_restore: ['Restaurou', 'b-ok', 'refresh'], trash_purge: ['Eliminou de vez', 'b-bad', 'trash'],
   recovery_code_used: ['Usou código de recuperação', 'b-warn', 'key'], recovery_codes_new: ['Criou códigos de recuperação', 'b-info', 'key'],
   password_reset_cli: ['Palavra-passe reposta na consola', 'b-warn', 'key'], backup: ['Fez cópia de segurança', 'b-ok', 'save'],
   app_update: ['Instalou atualização', 'b-ok', 'refresh'],
-  settings_update: ['Alterou definições', 'b-info', 'sliders'], ip_ban: ['Baniu IP', 'b-bad', 'ban'], ip_unban: ['Removeu ban', 'b-ok', 'unlock'],
+  settings_update: ['Alterou definições', 'b-info', 'sliders'], ip_ban: ['Bloqueou IP', 'b-bad', 'ban'], ip_unban: ['Desbloqueou IP', 'b-ok', 'unlock'],
 };
 const actInfo = (a) => ACTIONS[a] || [a, 'b-dim', 'activity'];
 
@@ -33,31 +33,32 @@ export function renderAdmin(view, c) {
   const fn = { dash, users, sessions, audit, shares, settings }[view] || dash;
   return fn();
 }
+const reloadBtn = (fn) => h('button', { class: 'btn', title: 'Recarregar', 'aria-label': 'Recarregar', onclick: fn }, icon('refresh', 16), h('span', { class: 'hide-sm' }, 'Recarregar'));
 const content = () => clear(ctx.els.content);
 function loading() { content().append(h('div', { class: 'stats' }, Array.from({ length: 4 }, () => h('div', { class: 'skeleton', style: { height: '110px' } })))); }
 
 /* ============================================================== DASHBOARD */
 async function dash() {
   document.title = 'Painel · ShareNOUVA';
-  ctx.setTop(h('h1', null, 'Painel de comando'), h('div', { class: 'spacer' }), h('button', { class: 'btn', onclick: dash }, icon('refresh', 16), 'Recarregar'));
+  ctx.setTop(h('h1', null, 'Painel de comando'), h('div', { class: 'spacer' }), reloadBtn(dash));
   loading();
   let s;
   try { s = await api('GET', '/api/admin/stats'); } catch (e) { return toast(e.message, 'error'); }
   const stat = (label, ic, val, hint, c1, c2, onclick) => h('div', { class: 'stat', style: { '--c': c1, '--c2': c2, cursor: onclick ? 'pointer' : '' }, onclick },
     h('div', { class: 'lbl' }, icon(ic, 16), label), h('div', { class: 'val' }, val), h('div', { class: 'hint' }, hint));
-  const usedPct = s.disk ? Math.round(((s.disk.total - s.disk.free) / s.disk.total) * 100) : 0;
   const go = (h2) => () => { location.hash = h2; };
   const cards = h('div', { class: 'stats' },
     stat('Utilizadores', 'users', s.users, `${s.admins} admin · ${s.totp} com 2FA`, 'rgba(139,92,255,.4)', '#b48cff', go('#/admin/users')),
     stat('Sessões ativas', 'monitor', s.sessions, 'dispositivos ligados agora', 'rgba(56,225,255,.3)', 'var(--ion)', go('#/admin/sessions')),
-    stat('Entradas 24h', 'logout', s.logins24h, `${s.uploads24h} carregamentos`, 'rgba(62,232,165,.3)', 'var(--ok)', go('#/admin/audit')),
+    stat('Entradas 24h', 'logout', s.logins24h, `${s.uploads24h} carregamento${s.uploads24h === 1 ? '' : 's'}`, 'rgba(62,232,165,.3)', 'var(--ok)', go('#/admin/audit')),
     stat('Falhas 24h', 'alert', s.failed24h, s.failed24h ? 'tentativas falhadas' : 'tudo calmo no espaço', 'rgba(255,77,109,.35)', 'var(--bad)', go('#/admin/audit')),
     stat('Contas retidas', 'ban', s.blocked + s.locked, `${s.blocked} bloqueadas · ${s.locked} trancadas`, 'rgba(255,138,61,.35)', 'var(--nova)', go('#/admin/users')),
-    stat('Links ativos', 'globe', s.shares, `${s.bans} IPs banidos`, 'rgba(255,61,139,.35)', 'var(--plasma)', go('#/admin/shares')),
+    stat('Links ativos', 'globe', s.shares, `${s.bans} IPs bloqueados`, 'rgba(255,61,139,.35)', 'var(--plasma)', go('#/admin/shares')),
     h('div', { class: 'stat', style: { '--c': 'rgba(255,210,122,.35)' } },
       h('div', { class: 'lbl' }, icon('archive', 16), 'Armazenamento'),
       h('div', { class: 'val' }, fmtSize(s.storageUsed).split(' ')[0], h('small', null, fmtSize(s.storageUsed).split(' ')[1])),
-      s.disk ? h('div', null, h('div', { class: 'bar' }, h('i', { style: { width: usedPct + '%' } })), h('div', { class: 'hint', style: { marginTop: '6px' } }, `Disco ${usedPct}% usado · ${fmtSize(s.disk.free)} livres`)) : null));
+      s.disks.map((d) => h('div', null, h('div', { class: `bar ${d.alert ? 'is-full' : ''}` }, h('i', { style: { width: d.pct + '%' } })),
+        h('div', { class: 'hint', style: { marginTop: '6px' } }, `${s.disks.length > 1 ? d.name : 'Disco'}: ${d.pct}% usado · ${fmtSize(d.free)} livres`)))));
 
   // activity spark (24h, hourly)
   const max = Math.max(1, ...s.hourly.map((x) => x.ok + x.fail));
@@ -76,7 +77,10 @@ async function dash() {
     h('button', { class: 'btn btn-sm mt', onclick: go('#/admin/audit') }, 'Ver auditoria completa', icon('chevronRight', 14)));
 
   const attention = h('div', { class: 'panel panel-pad' }, h('h3', null, icon('alert'), 'Precisa de atenção'));
-  if (!s.attention.length && !s.topFailIps.length) {
+  const full = s.disks.filter((d) => d.alert);
+  for (const d of full) attention.append(h('div', { class: 'note warn mt' }, icon('alert', 18), h('span', null, h('b', null, `Disco ${d.name} quase cheio: ${d.pct}%`), ` · restam ${fmtSize(d.free)}. Esvaziar a reciclagem pode ajudar.`)));
+  if (full.length && !s.attention.length && !s.topFailIps.length) { /* só o aviso do disco */ }
+  else if (!s.attention.length && !s.topFailIps.length) {
     attention.append(h('p', { class: 'desc' }, 'Nenhuma conta bloqueada, trancada ou com falhas. Céu limpo ✦'));
   } else {
     const ul = h('ul', { class: 'feed' });
@@ -92,12 +96,41 @@ async function dash() {
       const ul2 = h('ul', { class: 'feed' });
       for (const r of s.topFailIps) {
         ul2.append(h('li', null, h('div', { class: 'dot b-bad' }, icon('globe', 15)), h('div', { class: 'txt' }, h('span', { class: 'code' }, r.ip), h('small', null, `${r.n} falhas`)),
-          h('button', { class: 'btn btn-sm btn-danger', onclick: () => banDialog(r.ip, dash) }, icon('ban', 14), 'Banir')));
+          h('button', { class: 'btn btn-sm btn-danger', onclick: () => banDialog(r.ip, dash) }, icon('ban', 14), 'Bloquear')));
       }
       attention.append(ul2);
     }
   }
-  content().append(cards, h('div', { class: 'dash' }, activity, attention));
+  content().append(cards, livePanel(), h('div', { class: 'dash' }, activity, attention));
+}
+
+/** Quem está a transferir agora, atualizado de 2 em 2 segundos enquanto a página está aberta. */
+function livePanel({ hideEmpty = false } = {}) {
+  const list = h('ul', { class: 'devices' });
+  const total = h('span', { class: 'live-total' });
+  const panel = h('div', { class: `panel live ${hideEmpty ? 'hidden' : ''}` }, h('div', { class: 'live-head' }, h('h3', null, icon('activity'), 'A transferir agora'), total), list);
+  const draw = (items) => {
+    panel.classList.toggle('hidden', hideEmpty && !items.length);
+    const sum = items.reduce((n, t) => n + t.speed, 0);
+    total.textContent = items.length ? `${items.length} · ${fmtSize(sum)}/s` : '';
+    clear(list).append(...items.map((t) => {
+      const pct = t.total ? Math.floor(t.done / t.total * 100) : 0;
+      return h('li', null, h('div', { class: 'dev-ic' }, icon(t.kind === 'upload' ? 'upload' : 'download', 18)),
+        h('div', { class: 'dev-txt' }, h('b', { class: 'live-name', title: t.name }, t.name.split('/').pop()),
+          h('small', null, `${t.username || '—'} · ${t.ip} · ${fmtSize(t.done)} de ${fmtSize(t.total)}`),
+          h('div', { class: 'bar' }, h('i', { style: { width: pct + '%' } }))),
+        h('div', { class: 'live-num' }, h('b', null, `${pct}%`), h('small', null, t.speed ? `${fmtSize(t.speed)}/s` : 'parado'), h('small', null, t.speed ? `faltam ${fmtLeft((t.total - t.done) / t.speed)}` : '')));
+    }));
+    if (!items.length) list.append(h('li', { class: 'sec-empty' }, 'Ninguém está a transferir neste momento.'));
+  };
+  let seen = false;
+  const tick = async () => {
+    if (panel.isConnected) seen = true; else if (seen) return;
+    if (!document.hidden) try { draw((await api('GET', '/api/admin/transfers', undefined, { quiet: true })).transfers); } catch (e) { if (e.status === 401 || e.status === 403) return; }
+    setTimeout(tick, 2000);
+  };
+  tick();
+  return panel;
 }
 
 function feedItem(a) {
@@ -130,7 +163,7 @@ let userQuery = '';
 async function users() {
   document.title = 'Utilizadores · ShareNOUVA';
   ctx.setTop(h('h1', null, 'Utilizadores'), h('div', { class: 'spacer' }),
-    h('button', { class: 'btn btn-primary', onclick: () => userEditor(null) }, icon('userPlus', 17), 'Novo utilizador'));
+    h('button', { class: 'btn btn-primary', onclick: () => userEditor(null) }, icon('userPlus', 17), 'Novo', h('span', { class: 'hide-sm', style: { marginLeft: '-4px' } }, 'utilizador')));
   loading();
   let list;
   try { list = (await api('GET', '/api/admin/users')).users; } catch (e) { return toast(e.message, 'error'); }
@@ -167,7 +200,7 @@ async function users() {
           h('button', { class: 'btn-icon', title: 'Editar', onclick: () => userEditor(u) }, icon('edit', 17)),
           h('button', { class: 'btn-icon', title: 'Mais', onclick: (e) => { e.stopPropagation(); userMenu(u, e.currentTarget); } }, icon('more', 18)))));
     }
-    clear(tableHost).append(rows.length ? h('div', { class: 'panel' }, h('div', { class: 'table-wrap' }, h('table', { class: 'table' },
+    clear(tableHost).append(rows.length ? h('div', { class: 'panel' }, h('div', { class: 'table-wrap' }, h('table', { class: 'table stack' },
       h('thead', null, h('tr', null, h('th', null, 'Utilizador'), h('th', null, 'Papel'), h('th', null, 'Estado'), h('th', { class: 'hide-md' }, 'Espaço'), h('th', { class: 'hide-sm' }, 'Último acesso'), h('th'))),
       tbody))) : h('div', { class: 'empty' }, h('p', null, 'Nenhum utilizador corresponde ao filtro.')));
   }
@@ -189,7 +222,7 @@ function userMenu(u, anchor) {
     { label: isMe ? 'Terminar as minhas outras sessões' : 'Terminar todas as sessões', icon: 'logout', run: async () => {
       try { const r = await api('POST', `/api/admin/users/${u.id}/logout`, {}); toast(`${r.count} sess${r.count === 1 ? 'ão terminada' : 'ões terminadas'}`, 'success'); users(); } catch (e) { toast(e.message, 'error'); }
     } },
-    u.lastIp ? { label: `Banir último IP (${u.lastIp})`, icon: 'globe', run: () => banDialog(u.lastIp, users) } : null,
+    u.lastIp ? { label: `Bloquear último IP (${u.lastIp})`, icon: 'globe', run: () => banDialog(u.lastIp, users) } : null,
     '-',
     !isMe ? (u.blocked ? { label: 'Desbloquear', icon: 'unlock', run: () => quick(`/api/admin/users/${u.id}/unblock`, 'Desbloqueado', users) } : { label: 'Bloquear…', icon: 'ban', danger: true, run: () => blockDialog(u) }) : null,
     !isMe ? { label: 'Eliminar utilizador', icon: 'trash', danger: true, run: () => deleteUser(u) } : null,
@@ -235,6 +268,7 @@ function userEditor(u) {
   const scopePick = folderPicker(u?.scope || '', isNew ? '/users/<utilizador> (automático)' : '/');
   const scope = scopePick.input;
   const pw = h('input', { class: 'input', type: 'text', placeholder: isNew ? 'vazio = gerar automaticamente' : 'vazio = manter', autocomplete: 'new-password' });
+  const quota = h('input', { class: 'input', type: 'number', min: 0, step: 'any', placeholder: 'sem limite', value: u?.quotaMB ? +(u.quotaMB / 1024).toFixed(2) : '' });
   const mustChange = switchEl('Obrigar a mudar no primeiro login', 'Recomendado', isNew ? true : !!u?.mustChangePassword);
   const managedPw = switchEl('Palavra-passe gerida pelo administrador', 'O utilizador não pode mudar a palavra-passe', !!u?.passwordManaged);
   const syncPw = () => { mustChange.input.disabled = managedPw.input.checked; if (managedPw.input.checked) mustChange.input.checked = false; mustChange.el.classList.toggle('is-disabled', managedPw.input.checked); };
@@ -257,6 +291,7 @@ function userEditor(u) {
       h('label', { class: 'field' }, h('span', null, 'Nome de utilizador'), username),
       h('label', { class: 'field' }, h('span', null, 'Nome a mostrar'), display),
       h('label', { class: 'field' }, h('span', null, 'Papel'), role),
+      h('label', { class: 'field' }, h('span', null, 'Limite de espaço (GB)'), quota, h('small', null, 'Conta tudo o que está na pasta raiz desta conta e na reciclagem dela.')),
       h('div', { class: 'field', style: { gridColumn: '1 / -1' } }, h('span', null, 'Pasta raiz (espaço)'), scopePick.el,
         h('small', null, 'O utilizador só vê o que está dentro desta pasta. Escolhe da lista ou escreve um caminho novo (é criado).'))),
     h('label', { class: 'field' }, h('span', null, isNew ? 'Palavra-passe inicial' : 'Nova palavra-passe'), pw),
@@ -272,7 +307,7 @@ function userEditor(u) {
       {
         label: isNew ? 'Criar utilizador' : 'Guardar', kind: 'primary', onClick: async () => {
           const perms = Object.fromEntries(PERMS.map(([k]) => [k, permSwitches[k].checked]));
-          const payload = { displayName: display.value, role: role.value, scope: scope.value, perms, mustChangePassword: mustChange.input.checked, require2fa: req2fa.input.checked, totpManaged: managed2fa.input.checked, passwordManaged: managedPw.input.checked };
+          const payload = { quotaMB: Math.round((parseFloat(quota.value) || 0) * 1024), displayName: display.value, role: role.value, scope: scope.value, perms, mustChangePassword: mustChange.input.checked, require2fa: req2fa.input.checked, totpManaged: managed2fa.input.checked, passwordManaged: managedPw.input.checked };
           if (isNew) payload.username = username.value.trim();
           if (pw.value) payload.password = pw.value;
           const r = isNew ? await api('POST', '/api/admin/users', payload) : await api('PATCH', `/api/admin/users/${u.id}`, payload);
@@ -445,32 +480,83 @@ async function deleteUser(u) {
 }
 
 /* =============================================================== SESSIONS */
+const BLOCK_TIMES = [[15, '15 minutos'], [60, '1 hora'], [360, '6 horas'], [1440, '24 horas'], [10080, '7 dias']];
+
+/** Terminar uma sessão, só ou com o IP bloqueado durante algum tempo. `all` serve para avisar quem mais está nesse IP. */
+export function endSessionDialog(s, all, then) {
+  const mine = all.find((x) => x.current)?.ip === s.ip;
+  const others = [...new Set(all.filter((x) => x.ip === s.ip && x.username !== s.username).map((x) => x.username))];
+  let minutes = 0, block = false;
+  const pick = h('div', { class: 'chips' });
+  const warn = h('div', { class: 'note warn' }, icon('alert', 18), h('span', null, `Ninguém consegue entrar a partir de ${s.ip}, seja qual for a conta, e os links públicos também deixam de abrir aí.`,
+    others.length ? h('b', null, ` Também afeta: ${others.join(', ')}.`) : null));
+  const opt = (on, title, text, disabled) => h('label', { class: `choice ${disabled ? 'is-disabled' : ''}` },
+    h('input', { type: 'radio', name: 'end', checked: !on, disabled, onchange: () => { block = on; minutes = on ? minutes || 60 : 0; draw(); } }),
+    h('span', null, h('b', null, title), h('small', null, text)));
+  const m = modal({
+    title: `Terminar a sessão de ${s.username}?`, icon: 'logout', className: 'modal-danger',
+    body: h('div', null, h('p', { class: 'muted-p' }, `${parseUA(s.ua)} · ${s.ip}`),
+      s.transfers ? h('div', { class: 'note warn' }, icon('download', 18), h('span', null, 'Está a transferir ficheiros agora. A transferência é cortada.')) : null,
+      opt(false, 'Só terminar', 'A sessão acaba já. A pessoa pode voltar a entrar.'),
+      opt(true, 'Terminar e bloquear o IP', mine ? 'Não dá: esta sessão está no mesmo IP que tu e também ficavas sem acesso.' : 'A sessão acaba já e esse IP fica sem acesso durante o tempo que escolheres.', mine),
+      pick, warn),
+    actions: [{ label: 'Cancelar' }, { label: 'Terminar', kind: 'danger', onClick: async () => {
+      await api('POST', `/api/admin/sessions/${s.id}/end`, { minutes: block ? minutes : 0 });
+      toast(block ? `Sessão terminada e ${s.ip} bloqueado` : 'Sessão terminada', 'success');
+      then?.();
+    } }],
+  });
+  const btn = m.el.querySelector('.modal-actions .btn-danger');
+  function draw() {
+    pick.classList.toggle('hidden', !block); warn.classList.toggle('hidden', !block);
+    clear(pick).append(...BLOCK_TIMES.map(([n, label]) => h('button', { type: 'button', class: `chip ${minutes === n ? 'on' : ''}`, onclick: () => { minutes = n; draw(); } }, label)));
+    btn.textContent = block ? `Terminar e bloquear ${BLOCK_TIMES.find((x) => x[0] === minutes)[1]}` : 'Terminar';
+  }
+  draw();
+}
+
 async function sessions() {
   document.title = 'Sessões · ShareNOUVA';
-  ctx.setTop(h('h1', null, 'Sessões ativas'), h('div', { class: 'spacer' }), h('button', { class: 'btn', onclick: sessions }, icon('refresh', 16), 'Atualizar'));
+  ctx.setTop(h('h1', null, 'Sessões ativas'), h('div', { class: 'spacer' }), reloadBtn(sessions));
   loading();
-  let list;
-  try { list = (await api('GET', '/api/admin/sessions')).sessions; } catch (e) { return toast(e.message, 'error'); }
+  let list, bans;
+  try { [{ sessions: list }, { bans }] = await Promise.all([api('GET', '/api/admin/sessions'), api('GET', '/api/admin/bans')]); } catch (e) { return toast(e.message, 'error'); }
   const tbody = h('tbody');
   for (const s of list) {
     const online = Date.now() - s.lastSeen < 5 * 60_000;
     tbody.append(h('tr', null,
-      h('td', null, h('div', { class: 'user-cell' }, avatar(s.username, 32), h('div', null, h('b', null, s.username), s.current ? h('small', null, 'esta sessão') : null))),
-      h('td', null, parseUA(s.ua)),
+      h('td', null, h('div', { class: 'user-cell' }, avatar(s.username, 34), h('div', null, h('b', null, s.username), h('small', null, parseUA(s.ua))))),
       h('td', null, h('span', { class: 'code' }, s.ip)),
-      h('td', { class: 'dim' }, h('span', { style: { color: online ? 'var(--ok)' : 'var(--faint)' } }, '● '), fmtRel(s.lastSeen)),
-      h('td', { class: 'dim hide-sm' }, fmtDate(s.createdAt)),
-      h('td', { class: 'dim hide-sm' }, fmtRel(s.expiresAt)),
-      h('td', { class: 'actions' }, s.current ? null : h('button', { class: 'btn btn-sm', onclick: async () => {
-        try { await api('DELETE', `/api/admin/sessions/${s.id}`); toast('Sessão terminada', 'success'); sessions(); } catch (e) { toast(e.message, 'error'); }
-      } }, icon('logout', 14), 'Terminar'))));
+      h('td', { class: 'dim' }, s.transfers ? h('span', { class: 'badge b-info' }, icon('download'), 'A transferir') : [h('span', { style: { color: online ? 'var(--ok)' : 'var(--faint)' } }, '● '), fmtRel(s.lastSeen)]),
+      h('td', { class: 'dim hide-md' }, fmtDate(s.createdAt)),
+      h('td', { class: 'dim hide-md' }, fmtRel(s.expiresAt)),
+      h('td', { class: 'actions' }, s.current ? h('span', { class: 'badge b-ok' }, 'Esta sessão')
+        : h('button', { class: 'btn btn-sm btn-danger', onclick: () => endSessionDialog(s, list, sessions) }, icon('logout', 14), 'Terminar'))));
   }
-  content().append(h('div', { class: 'panel' }, h('div', { class: 'table-wrap' }, h('table', { class: 'table' },
-    h('thead', null, h('tr', null, h('th', null, 'Utilizador'), h('th', null, 'Dispositivo'), h('th', null, 'IP'), h('th', null, 'Atividade'), h('th', { class: 'hide-sm' }, 'Início'), h('th', { class: 'hide-sm' }, 'Expira'), h('th'))),
-    tbody))));
+  content().append(livePanel({ hideEmpty: true }), h('div', { class: 'panel' }, h('div', { class: 'table-wrap' }, h('table', { class: 'table stack' },
+    h('thead', null, h('tr', null, h('th', null, 'Utilizador'), h('th', null, 'IP'), h('th', null, 'Atividade'), h('th', { class: 'hide-md' }, 'Início'), h('th', { class: 'hide-md' }, 'Expira'), h('th'))),
+    tbody))), h('div', { class: 'page' }, bansPanel(bans, sessions)));
+}
+
+/** IPs bloqueados: aparece nas Sessões e em Definições → Segurança. */
+function bansPanel(bans, again) {
+  const list = h('ul', { class: 'devices' }, bans.map((b) => h('li', null, h('div', { class: 'dev-ic is-bad' }, icon('ban', 18)),
+    h('div', { class: 'dev-txt' }, h('b', { class: 'code' }, b.ip), h('small', null, `${b.until ? `Acaba ${fmtRel(b.until)}` : 'Permanente'}${b.reason ? ` · ${b.reason}` : ''}`)),
+    h('button', { class: 'btn btn-sm', onclick: async () => {
+      try { await api('DELETE', `/api/admin/bans/${encodeURIComponent(b.ip)}`); toast('IP desbloqueado', 'success'); again(); } catch (e) { toast(e.message, 'error'); }
+    } }, icon('unlock', 14), 'Desbloquear'))));
+  return section('ban', 'IPs bloqueados', 'Sem acesso ao ShareNOUVA, seja qual for a conta.',
+    bans.length ? list : h('p', { class: 'sec-empty' }, 'Nenhum IP bloqueado.'),
+    h('div', { class: 'sec-foot' }, h('button', { class: 'btn btn-sm', type: 'button', onclick: () => banDialog('', again) }, icon('plus', 15), 'Bloquear um IP')));
 }
 
 /* ================================================================== AUDIT */
+const DETAIL = { password: 'com senha', hours: 'horas', maxDl: 'máx. transferências', role: 'papel', scope: 'pasta', require2fa: '2FA obrigatória', totpManaged: '2FA gerida', passwordManaged: 'palavra-passe gerida' };
+/** O servidor guarda alguns detalhes em JSON: mostra só o que foi escolhido, em português. */
+function fmtDetail(d) {
+  if (!d.startsWith('{')) return d;
+  try { return Object.entries(JSON.parse(d)).filter(([, v]) => v).map(([k, v]) => v === true ? DETAIL[k] || k : `${DETAIL[k] || k}: ${v}`).join(' · '); } catch { return d; }
+}
 let auditFilter = { q: '', action: '' };
 async function audit() {
   document.title = 'Auditoria · ShareNOUVA';
@@ -493,7 +579,7 @@ async function audit() {
           h('td', { class: 'dim', title: new Date(a.ts).toLocaleString('pt-PT') }, fmtDate(a.ts)),
           h('td', null, a.username ? h('div', { class: 'user-cell' }, avatar(a.username, 24), a.username) : h('span', { class: 'dim' }, '—')),
           h('td', null, h('span', { class: `badge ${cls}` }, icon(ic), label)),
-          h('td', { style: { maxWidth: '340px', wordBreak: 'break-word' } }, a.target ? h('span', { class: 'code' }, a.target) : null, a.detail ? h('div', { class: 'dim', style: { whiteSpace: 'normal' } }, a.detail) : null),
+          h('td', { style: { maxWidth: '340px', wordBreak: 'break-word' } }, a.target ? h('span', { class: 'code' }, a.target) : null, a.detail ? h('div', { class: 'dim', style: { whiteSpace: 'normal' } }, fmtDetail(a.detail)) : null),
           h('td', { class: 'hide-sm' }, h('span', { class: 'code' }, a.ip || '—'))));
         last = a.id;
       }
@@ -511,7 +597,7 @@ async function audit() {
   drawChips();
   content().append(
     h('div', { class: 'filters' }, chips, h('div', { class: 'spacer' }), h('div', { class: 'input-icon', style: { width: '260px' } }, icon('search', 16), q)),
-    h('div', { class: 'panel' }, h('div', { class: 'table-wrap' }, h('table', { class: 'table' },
+    h('div', { class: 'panel' }, h('div', { class: 'table-wrap' }, h('table', { class: 'table stack' },
       h('thead', null, h('tr', null, h('th', null, 'Quando'), h('th', null, 'Quem'), h('th', null, 'Ação'), h('th', null, 'Alvo / detalhe'), h('th', { class: 'hide-sm' }, 'IP'))), tbody))),
     more);
   load(true);
@@ -534,10 +620,10 @@ function banDialog(ip, then) {
   const reason = h('input', { class: 'input', placeholder: 'ex.: força bruta' });
   const dur = h('select', { class: 'input' }, h('option', { value: '0' }, 'Permanente'), h('option', { value: '1' }, '1 hora'), h('option', { value: '24' }, '24 horas'), h('option', { value: '168' }, '7 dias'));
   modal({
-    title: 'Banir endereço IP', icon: 'ban', className: 'modal-danger',
+    title: 'Bloquear um IP', icon: 'ban', className: 'modal-danger',
     body: h('div', null, h('p', { class: 'muted-p' }, 'Todos os pedidos desse IP serão recusados, incluindo links públicos.'),
       h('label', { class: 'field' }, h('span', null, 'IP'), ipIn), h('label', { class: 'field' }, h('span', null, 'Motivo'), reason), h('label', { class: 'field' }, h('span', null, 'Duração'), dur)),
-    actions: [{ label: 'Cancelar' }, { label: 'Banir', kind: 'danger', onClick: async () => { await api('POST', '/api/admin/bans', { ip: ipIn.value.trim(), reason: reason.value, hours: +dur.value }); toast('IP banido', 'success'); then?.(); } }],
+    actions: [{ label: 'Cancelar' }, { label: 'Bloquear', kind: 'danger', onClick: async () => { await api('POST', '/api/admin/bans', { ip: ipIn.value.trim(), reason: reason.value, hours: +dur.value }); toast('IP bloqueado', 'success'); then?.(); } }],
   });
 }
 
@@ -545,7 +631,7 @@ function backupPanel(b) {
   const box = h('div');
   const draw = () => clear(box).append(
     b.error ? h('div', { class: 'note warn' }, icon('alert', 18), h('span', null, `A última cópia falhou: ${b.error}`)) : '',
-    h('p', { class: 'upd-line' }, h('b', null, b.last ? `Última cópia: ${fmtRel(b.last)}` : 'Ainda não há cópias'), h('br'), `${b.count} guardadas em ${b.dir}`),
+    h('p', { class: 'upd-line' }, h('b', null, b.last ? `Última cópia: ${fmtRel(b.last)}` : 'Ainda não há cópias'), h('br'), `${b.count} guardada${b.count === 1 ? '' : 's'} em ${b.dir}`),
     b.external ? '' : h('p', { class: 'desc' }, 'Estão no mesmo disco dos dados. Para as pôr noutro, define SN_BACKUP_DIR.'),
     h('button', { class: 'btn', type: 'button', onclick: async (e) => {
       e.currentTarget.disabled = true;
@@ -553,56 +639,88 @@ function backupPanel(b) {
       draw();
     } }, icon('save', 16), 'Copiar agora'));
   draw();
-  return h('div', { class: 'panel panel-pad' }, h('h3', null, icon('archive'), 'Cópias de segurança'),
-    h('p', { class: 'desc' }, 'Contas, permissões e definições, uma vez por dia (guarda as últimas 14). Não inclui os teus ficheiros.'), box);
+  box.className = 'sec-pad';
+  return section('archive', 'Cópias de segurança', 'Contas, permissões e definições, uma vez por dia (guarda as últimas 14). Não inclui os teus ficheiros.', box);
 }
+
+const TABS = [['geral', 'Geral', 'sparkle'], ['seguranca', 'Segurança', 'shieldCheck'], ['sistema', 'Sistema', 'refresh']];
 
 async function settings() {
   document.title = 'Definições · ShareNOUVA';
   ctx.setTop(h('h1', null, 'Definições'));
   loading();
   let s, bans, bk;
-  try { [s, bans, bk] = await Promise.all([api('GET', '/api/admin/settings'), api('GET', '/api/admin/bans'), api('GET', '/api/admin/backup')]); } catch (e) { return toast(e.message, 'error'); }
-  const v = s.settings;
+  try { [s, { bans }, bk] = await Promise.all([api('GET', '/api/admin/settings'), api('GET', '/api/admin/bans'), api('GET', '/api/admin/backup')]); } catch (e) { return toast(e.message, 'error'); }
   const f = {};
-  const num = (k, label, hint, min, max) => { f[k] = h('input', { class: 'input', type: 'number', min, max, value: v[k] }); return h('label', { class: 'field' }, h('span', null, label), f[k], hint ? h('small', null, hint) : null); };
-  const sw = (k, label, hint) => { const x = switchEl(label, hint, v[k]); f[k] = x.input; return x.el; };
-  f.instanceName = h('input', { class: 'input', value: v.instanceName, maxlength: '40' });
-  const grid = h('div', { class: 'settings-grid' },
-    h('div', { class: 'panel panel-pad' }, h('h3', null, icon('lock'), 'Proteção de login'), h('p', { class: 'desc' }, 'Tranca só o IP que falha: ninguém consegue trancar a conta de outra pessoa.'),
-      h('div', { class: 'grid2' }, num('lockoutThreshold', 'Falhas até trancar', null, 2, 50), num('lockoutMinutes', 'Minutos trancada', null, 1, 1440)),
-      num('ipRateLimitPerMin', 'Tentativas de login por IP / minuto', 'Acima disto o IP recebe “aguarda um minuto”', 3, 1000)),
-    h('div', { class: 'panel panel-pad' }, h('h3', null, icon('key'), 'Palavras-passe & 2FA'), h('p', { class: 'desc' }, 'Políticas aplicadas a todas as contas.'),
-      num('minPasswordLength', 'Comprimento mínimo', null, 6, 64),
-      sw('require2faForAdmins', '2FA obrigatória para administradores', 'Admins sem 2FA são obrigados a configurá-la')),
-    h('div', { class: 'panel panel-pad' }, h('h3', null, icon('clock'), 'Sessões'), h('p', { class: 'desc' }, 'Quanto tempo alguém fica com sessão iniciada.'),
-      h('div', { class: 'grid2' }, num('sessionHours', 'Duração máx. (horas)', null, 1, 720), num('idleMinutes', 'Inatividade (minutos)', null, 5, 43200))),
-    h('div', { class: 'panel panel-pad' }, h('h3', null, icon('sparkle'), 'Geral'), h('p', { class: 'desc' }, 'Partilhas, limites e retenção.'),
-      h('label', { class: 'field' }, h('span', null, 'Nome da instância'), f.instanceName),
-      h('div', { class: 'grid2' }, num('maxUploadMB', 'Upload máx. (MB)', null, 1, 1048576), num('auditRetentionDays', 'Guardar auditoria (dias)', null, 1, 3650)),
-      num('trashDays', 'Guardar na reciclagem (dias)', 'Com 0 fica desligada: elimina logo e esvazia o que lá estiver', 0, 365),
-      sw('allowPublicShares', 'Permitir links públicos', 'Desligar suspende todos os links existentes')),
-    updatePanel(sw('checkUpdates', 'Procurar versões novas', 'Pergunta ao GitHub de 6 em 6 horas. Mais nada sai do servidor.')),
-    backupPanel(bk));
-  const save = h('button', { class: 'btn btn-primary' }, icon('save', 16), 'Guardar definições');
-  save.addEventListener('click', async () => {
-    const payload = {};
-    for (const [k, el] of Object.entries(f)) payload[k] = el.type === 'checkbox' ? el.checked : el.type === 'number' ? parseInt(el.value, 10) : el.value;
-    save.disabled = true;
-    try { await api('PUT', '/api/admin/settings', payload); toast('Definições guardadas ✦', 'success'); ctx.state.instance.name = payload.instanceName; ctx.state.instance.trashDays = payload.trashDays; }
-    catch (e) { toast(e.message, 'error'); } finally { save.disabled = false; }
-  });
+  const num = (k, label, hint, unit, min, max) => {
+    f[k] = h('input', { class: 'input', type: 'number', min, max, value: s.settings[k] });
+    return setRow(label, hint, [f[k], h('em', null, unit)]);
+  };
+  const sw = (k, label, hint) => {
+    f[k] = h('input', { type: 'checkbox', checked: s.settings[k] });
+    const row = setRow(label, hint, [f[k], h('span', { class: 'track' })]);
+    row.classList.add('switch');
+    return row;
+  };
+  f.instanceName = h('input', { class: 'input wide', value: s.settings.instanceName, maxlength: '40' });
+  const bansHost = h('div');
+  const drawBans = async (fresh) => { if (fresh) ({ bans } = await api('GET', '/api/admin/bans')); clear(bansHost).append(bansPanel(bans, () => drawBans(true))); };
+  drawBans(false);
 
-  const banBody = h('tbody');
-  for (const b of bans.bans) {
-    banBody.append(h('tr', null, h('td', null, h('span', { class: 'code' }, b.ip)), h('td', { class: 'dim' }, b.reason || '—'), h('td', { class: 'dim' }, b.until ? fmtRel(b.until) : 'Permanente'),
-      h('td', { class: 'actions' }, h('button', { class: 'btn btn-sm', onclick: async () => { await api('DELETE', `/api/admin/bans/${encodeURIComponent(b.ip)}`); toast('Ban removido', 'success'); settings(); } }, 'Remover'))));
-  }
-  const bansPanel = h('div', { class: 'panel mt' },
-    h('div', { class: 'panel-pad', style: { display: 'flex', alignItems: 'center', gap: '12px', paddingBottom: '10px' } },
-      h('div', { style: { flex: 1 } }, h('h3', null, icon('ban'), 'IPs banidos'), h('p', { class: 'desc', style: { margin: 0 } }, 'Endereços impedidos de aceder ao ShareNOUVA.')),
-      h('button', { class: 'btn btn-danger', onclick: () => banDialog('', settings) }, icon('plus', 16), 'Banir IP')),
-    bans.bans.length ? h('table', { class: 'table' }, h('thead', null, h('tr', null, h('th', null, 'IP'), h('th', null, 'Motivo'), h('th', null, 'Expira'), h('th'))), banBody)
-      : h('p', { class: 'dim', style: { padding: '0 22px 20px' } }, 'Nenhum IP banido.'));
-  content().append(grid, h('div', { class: 'sticky-save' }, save), bansPanel);
+  const pages = {
+    geral: [
+      section('sparkle', 'Instância', 'O nome que aparece no separador do navegador e nos links.', setRow('Nome', null, f.instanceName)),
+      section('upload', 'Ficheiros e partilhas', 'Limites para toda a gente.',
+        num('maxUploadMB', 'Tamanho máximo por ficheiro', 'Ao carregar', 'MB', 1, 1048576),
+        sw('allowPublicShares', 'Permitir links públicos', 'Desligar suspende todos os links existentes')),
+      section('clock', 'Retenção', 'Durante quanto tempo se guardam as coisas antigas.',
+        num('trashDays', 'Reciclagem', 'Com 0 fica desligada: elimina logo e esvazia o que lá estiver', 'dias', 0, 365),
+        num('diskAlertPct', 'Avisar quando um disco chegar a', 'O aviso aparece na barra lateral e no painel de comando', '% cheio', 50, 99),
+        num('auditRetentionDays', 'Auditoria', null, 'dias', 1, 3650)),
+    ],
+    seguranca: [
+      section('lock', 'Proteção de login', 'Tranca só o IP que falha: ninguém consegue trancar a conta de outra pessoa.',
+        num('lockoutThreshold', 'Falhas até trancar', null, 'falhas', 2, 50),
+        num('lockoutMinutes', 'Tempo trancado', null, 'min', 1, 1440),
+        num('ipRateLimitPerMin', 'Tentativas de login por IP', 'Acima disto o IP recebe “aguarda um minuto”', 'por min', 3, 1000)),
+      section('key', 'Palavras-passe e 2FA', 'Aplica-se a todas as contas.',
+        num('minPasswordLength', 'Comprimento mínimo', null, 'caracteres', 6, 64),
+        sw('require2faForAdmins', '2FA obrigatória para administradores', 'Admins sem 2FA são obrigados a configurá-la')),
+      section('monitor', 'Sessões', 'Quanto tempo alguém fica com sessão iniciada.',
+        num('sessionHours', 'Duração máxima', null, 'horas', 1, 720),
+        num('idleMinutes', 'Terminar por inatividade', 'Uma transferência a decorrer conta como atividade', 'min', 5, 43200)),
+      bansHost,
+    ],
+    sistema: [
+      updatePanel(sw('checkUpdates', 'Procurar versões novas', 'Pergunta ao GitHub de 6 em 6 horas. Mais nada sai do servidor.')),
+      backupPanel(bk),
+    ],
+  };
+
+  const read = () => Object.fromEntries(Object.entries(f).map(([k, el]) => [k, el.type === 'checkbox' ? el.checked : el.type === 'number' ? parseInt(el.value, 10) : el.value]));
+  const changed = () => { const now = read(); return Object.keys(f).filter((k) => now[k] !== s.settings[k]); };
+  const saveBtn = h('button', { class: 'btn btn-primary', type: 'button', onclick: async () => {
+    saveBtn.disabled = true;
+    try {
+      s.settings = (await api('PUT', '/api/admin/settings', Object.fromEntries(changed().map((k) => [k, read()[k]])))).settings;
+      toast('Definições guardadas ✦', 'success');
+      Object.assign(ctx.state.instance, { name: s.settings.instanceName, trashDays: s.settings.trashDays, allowPublicShares: s.settings.allowPublicShares, minPasswordLength: s.settings.minPasswordLength, maxUploadMB: s.settings.maxUploadMB });
+      reset();
+    } catch (e) { toast(e.message, 'error'); } finally { saveBtn.disabled = false; }
+  } }, icon('save', 16), 'Guardar');
+  const reset = () => { for (const [k, el] of Object.entries(f)) { if (el.type === 'checkbox') el.checked = s.settings[k]; else el.value = s.settings[k]; } sync(); };
+  const bar = h('div', { class: 'savebar' }, h('span', null, 'Tens alterações por guardar'), h('button', { class: 'btn btn-ghost', type: 'button', onclick: reset }, 'Descartar'), saveBtn);
+  const sync = () => bar.classList.toggle('on', changed().length > 0);
+
+  const tabs = h('div', { class: 'tabs', role: 'tablist' });
+  // As páginas ficam todas montadas: o estado da atualização continua vivo e nada do que se escreveu se perde ao mudar.
+  for (const k of Object.keys(pages)) pages[k] = h('div', { class: 'page', role: 'tabpanel' }, pages[k]);
+  const host = h('div', { oninput: sync, onchange: sync }, Object.values(pages));
+  const show = (id) => {
+    history.replaceState(null, '', `#/admin/settings/${id}`);
+    clear(tabs).append(...TABS.map(([x, label, ic]) => h('button', { type: 'button', role: 'tab', 'aria-selected': String(x === id), class: x === id ? 'on' : '', onclick: () => show(x) }, icon(ic, 16), label)));
+    for (const [k, el] of Object.entries(pages)) el.classList.toggle('hidden', k !== id);
+  };
+  show(pages[ctx.sub] ? ctx.sub : 'geral');
+  content().append(tabs, host, bar);
 }

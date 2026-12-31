@@ -165,7 +165,7 @@
       <details><summary>Posso partilhar pastas que já tenho no PC ou no servidor?</summary><p>Sim. No <code>docker-compose.yml</code>, troca <code>sn-files:/srv/files</code> pelo caminho da tua pasta, por exemplo <code>D:/Partilha:/srv/files</code> no Windows ou <code>/mnt/dados:/srv/files</code> no Linux. Em Linux, a pasta tem de pertencer ao utilizador 1000 (<code>sudo chown -R 1000:1000 /mnt/dados</code>) ou defines <code>user: "UID:GID"</code> no compose.</p></details>
       <details><summary>Quanto espaço ocupa? Funciona num Raspberry Pi?</summary><p>A imagem tem cerca de 60 MB e usa à volta de 100 MB de memória. Há versões para Intel/AMD (amd64) e ARM (arm64), por isso corre num Raspberry Pi 4/5, em Macs com chip Apple e na maioria dos NAS.</p></details>
       <details><summary>Os meus ficheiros vão para algum lado?</summary><p>Não. O ShareNOUVA corre no teu equipamento e não fala com nenhum serviço externo. Os ficheiros ficam onde estão.</p></details>
-      <details><summary>Há limite de tamanho nos carregamentos?</summary><p>O limite é configurável em <b>Definições</b> (4 GB por omissão). Transferências e ZIPs não têm limite e podem ser retomadas.</p></details>
+      <details><summary>Há limite de tamanho nos carregamentos?</summary><p>O limite é configurável em <b>Definições</b> (4 GB por omissão). Transferências e ZIPs não têm limite. Tanto os envios como as transferências retomam de onde ficaram se a rede falhar.</p></details>
       <details><summary>Como mudo a porta 8080?</summary><p>Troca o primeiro número em <code>"8080:8080"</code> (ou em <code>-p 8080:8080</code>), por exemplo <code>"9000:8080"</code>, e abre <code>http://localhost:9000</code>.</p></details>
     </section>
   </main>

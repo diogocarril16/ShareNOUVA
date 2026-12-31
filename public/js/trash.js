@@ -26,13 +26,13 @@ export async function viewTrash({ els, setTop, state, emptyState }) {
         h('div', { style: { minWidth: 0 } }, h('span', null, it.name), h('small', { style: { display: 'block', color: 'var(--faint)', fontWeight: 400 } }, it.path)))),
       admin ? h('td', { class: 'dim hide-sm' }, it.by || '—') : null,
       h('td', { class: 'dim hide-sm' }, it.size == null ? '—' : fmtSize(it.size)),
-      h('td', { class: 'dim' }, fmtRel(it.expiresAt)),
+      h('td', { class: 'dim', 'data-l': 'Apaga-se' }, fmtRel(it.expiresAt)),
       h('td', { class: 'actions' },
         h('button', { class: 'btn btn-sm', onclick: () => act('/api/trash/restore', { ids: [it.id] }, `“${it.name}” restaurado ✦`) }, icon('refresh', 14), 'Restaurar'),
         h('button', { class: 'btn-icon', title: 'Eliminar de vez', 'aria-label': `Eliminar ${it.name} de vez`, onclick: () => purge({ ids: [it.id] }, `Eliminar “${it.name}” de vez?`, 'Não dá para recuperar.') }, icon('trash', 17)))));
   }
-  els.content.append(h('p', { class: 'dim' }, `Os itens ocupam espaço no disco até serem eliminados de vez, ao fim de ${days} dias.`),
-    h('div', { class: 'panel' }, h('div', { class: 'table-wrap' }, h('table', { class: 'table' },
+  els.content.append(h('p', { class: 'muted-p' }, `Os itens ocupam espaço no disco até serem eliminados de vez, ao fim de ${days} dias.`),
+    h('div', { class: 'panel' }, h('div', { class: 'table-wrap' }, h('table', { class: 'table stack' },
       h('thead', null, h('tr', null, h('th', null, 'Item'), admin ? h('th', { class: 'hide-sm' }, 'Eliminado por') : null, h('th', { class: 'hide-sm' }, 'Tamanho'), h('th', null, 'Apaga-se'), h('th'))),
       tbody))));
 }
